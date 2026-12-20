@@ -40,4 +40,6 @@ bin/citri -I ../citri-qwen4-rx7900xtx/lib -e Qwen4/RX7900XTX --listen --model /p
 
 An engine is a Rack application. `include Citri::OpenAI` handles routing, JSON, the request fields every engine treats alike, stop strings, UTF-8 buffering, SSE framing and timings. The engine renders and tokenizes a request in `prepare` and generates in `complete`. [`lib/citri/open_ai.rb`](lib/citri/open_ai.rb) lists the methods it provides.
 
+`Citri::HFCache.fetch(repo, path)` returns a Hugging Face Hub file, as llama.cpp fetches one: as of the commit `main` points to, from the Hugging Face cache (`HF_HUB_CACHE`, `HF_HOME`, `~/.cache/huggingface/hub`), downloading and resuming as needed. When the Hub is unreachable, or with `HF_HUB_OFFLINE=1`, it uses the cache. Engines name their presets' files with it.
+
 `Citri::PromptCache` keeps one resident sequence with checkpoints, parks other sessions in RAM or an unlinked spill file, and matches prefixes. The engine subclasses it to bind its graphs, prefill and decode. Its target and any drafter save and restore their state as opaque `[parts, meta]` snapshots. [`lib/citri/prompt_cache.rb`](lib/citri/prompt_cache.rb) describes the protocol.
