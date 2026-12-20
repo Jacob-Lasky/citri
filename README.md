@@ -6,6 +6,7 @@ Citri was called Citron until December 2026. The new name is Latin for citrons: 
 
 | Engine (`-e`) | Repository | Model |
 | --- | --- | --- |
+| `Qwen4/Mac` | [`citri-qwen4-mac`](https://github.com/kazuho/citri-qwen4-mac) | Qwen4-35B-A3B on Apple silicon |
 | `Qwen4/RX7900XTX` | `citri-qwen4-rx7900xtx` | Qwen4-35B-A3B on an RX 7900 XTX or another RDNA3 Radeon |
 | `MuseGlimmer15/RX7900XTX` | `citri-museglimmer15-rx7900xtx` | Muse Glimmer 1.5 30B on an RX 7900 XTX |
 
