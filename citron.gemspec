@@ -7,7 +7,8 @@ Gem::Specification.new do |s|
   s.authors = ['Kazuho Oku']
   s.license = 'MIT'
   s.required_ruby_version = '>= 3.2'
-  s.files = Dir['lib/**/*.rb', 'bin/citron', 'LICENSE', 'README.md']
+  # The llama.cpp chat UI as rake chat_ui builds it, without llama.cpp itself.
+  s.files = Dir['lib/**/*.rb', 'bin/citron', 'LICENSE', 'README.md', 'build/citron-ui/LICENSE', 'build/citron-ui/dist/**/*']
   s.bindir = 'bin'
   s.executables = ['citron']
   s.add_dependency 'rack', '~> 3.0'

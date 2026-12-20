@@ -13,6 +13,8 @@ task :chat_ui do
   end
   abort 'Chat UI unavailable. Build ui/apps/chat/dist in deps/llama.cpp or retry rake chat_ui.' unless
     [dest, "#{src}/ui/apps/chat"].any? { |dir| File.file?("#{dir}/dist/index.html") }
+  # The gem ships the built UI with its license, but no llama.cpp source.
+  cp "#{src}/ui/apps/chat/LICENSE", "#{dest}/LICENSE"
 end
 
 desc 'Run the Ruby tests'

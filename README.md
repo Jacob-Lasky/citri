@@ -11,7 +11,7 @@ Each engine's README has its build steps, models, options and benchmarks.
 
 ## Build
 
-Install Ruby 3.2 or later with the `rack`, `rackup` and `webrick` gems, and CMake for the chat UI. Then fetch llama.cpp, whose chat UI the server bundles, and prepare the UI:
+Install Ruby 3.2 or later with the `rack`, `rackup` and `webrick` gems, and CMake for the chat UI. The server bundles llama.cpp's chat UI; llama.cpp is a submodule only to fetch or build it, and the gem ships the built UI without llama.cpp itself. Fetch the submodule and prepare the UI:
 
 ```sh
 git submodule update --init
