@@ -1,5 +1,5 @@
 require 'tmpdir'
-require_relative 'generation'
+require_relative 'cancelled'
 
 module Citron
   # File-backed checkpoints spill to a file in TMPDIR that is unlinked as soon as
@@ -54,26 +54,39 @@ module Citron
     def close = @io.close
   end
 
-  # One resident sequence. The token history describes the KV actually written on
-  # device, including any accepted draft tokens. Checkpoints only belong to this history.
+  # One resident sequence with checkpoints, and parked sessions in host memory
+  # or a spill file. The token history describes the KV actually written on
+  # device, including any accepted draft tokens. Checkpoints only belong to
+  # this history.
+  #
+  # An engine subclasses it. bind(sampling, prompt_tokens) builds the graphs
+  # for a request and sets @target, and @drafter if there is one; it can
+  # call park(@session_limit) and release_graph first. prefill_segment(ids,
+  # pos, stop, timings) prefills ids[pos...stop], and decode(ids, boundary,
+  # limit, sampling, seed, timings) steps the last prompt token and yields
+  # each output token. release_device frees what bind made, prepare_sampling
+  # adapts a request's sampling to its prompt, and begin_prompt runs before
+  # the first prefill.
+  #
+  # The target provides position, tokens, kv_bytes(n), transfer_kv(n, kv,
+  # stored_tokens = nil), state_bytes, snapshot and rewind(position, state);
+  # a drafter provides state_bytes, snapshot and rewind(state). A snapshot
+  # is [parts, meta]: byte strings the cache may store in a file, and
+  # whatever the engine needs to restore them. A nil state resets.
   class PromptCache
-    class Cancelled < StandardError; end
+    Cancelled = Citron::Cancelled
     SPACING = 8192
-    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
+    Parked = Struct.new(:key, :tokens, :kv, :state, :checkpoints, :bytes)
     attr_reader :cached_tokens
 
-    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 1024,
-                   storage: :ram, images: nil)
+    def initialize(capacity, sessions: 4, ram_mib: 1024, storage: :ram)
       raise ArgumentError, 'cache-sessions must be positive' unless sessions.positive?
       raise ArgumentError, 'cache-storage must be file or ram' unless [:file,:ram].include?(storage)
       @file_backed = storage == :file
-      @images = images
-      @looped = Weights.loop_adapter(looped) if looped
-      @langfix = langfix
       @session_limit, @budget = sessions, ram_mib*1024**2
       @parked = []
       @checkpoints = {}
-      @model, @vocab, @capacity, @draft, @gpu_index = model, vocab, capacity, draft, gpu_index
+      @capacity = capacity
     end
 
     def close
@@ -82,56 +95,13 @@ module Citron
       @spill&.close
     end
 
-    private def release_graph
-      @lifetime&.close
-      @lifetime = @configuration = @target = @drafter = nil
-      self.checkpoints = {}
-    end
-
-    # Replacing the table returns slots that no checkpoint uses any more.
-    private def checkpoints=(table)
-      if @spill
-        live = table.values.map { |target,_| target.first }
-        @checkpoints.each_value { |target,_| @spill.release(target.first) unless live.include?(target.first) }
-      end
-      @checkpoints = table
-    end
-
-    # Position 0 has no checkpoint: nil states reset the target.
-    private def saved_state(entry)
-      target, draft = entry
-      return [target,draft] unless @file_backed && target
-      slot, sizes, history = target
-      parts = @spill.load(slot,sizes)
-      draft = [draft[0],draft[1],parts.pop(draft.last)] if draft
-      [[parts,history],draft]
-    end
-
-    private def snapshot
-      target, draft = @target.snapshot, @drafter&.snapshot
-      return [target,draft] unless @file_backed
-
-      # The target and drafter share one slot. Keep the embedding history
-      # and draft ring positions with the range lengths in memory.
-      parts = target.first
-      if draft
-        first, next_pos, ranges = draft
-        parts += ranges
-        draft = [first,next_pos,ranges.size]
-      end
-      @spill ||= SpillFile.new(state_bytes)
-      [[@spill.store(parts),parts.map(&:bytesize),target.last],draft]
-    end
-
     def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
-      sampling = sampling.for_generation(@vocab, ids)
+      sampling = prepare_sampling(sampling, ids)
       bind(sampling,ids.size-1)
       boundary = ids.size - 1
       position = select_session(key,ids,boundary,reuse)
       unless position == @target.position
-        target_state, draft_state = saved_state(@checkpoints[position])
-        @target.rewind(position,target_state)
-        @drafter&.rewind(draft_state)
+        restore(position, @checkpoints[position])
         self.checkpoints = @checkpoints.reject { |n,_| n > position }
       end
       trim_parked(@session_limit-1, @checkpoints.size*state_bytes)
@@ -139,7 +109,7 @@ module Citron
       @cached_tokens = @target.position
       fresh = ids.size - @cached_tokens - (limit.zero? ? 1 : 0)
       timings&.start_prompt(fresh, @cached_tokens)
-      @drafter&.flush_injection
+      begin_prompt
       while @target.position < boundary
         pos = @target.position
         stop = [boundary, (pos / SPACING + 1) * SPACING].min
@@ -161,74 +131,50 @@ module Citron
 
     private
 
-    # Prefills ids[pos...stop], injecting the drafter's features.
-    def prefill_segment(ids, pos, stop, timings)
-      if @drafter && stop-pos > 2048
-        # Everything before this suffix falls out of the drafter's sliding window.
-        @drafter.rewind(nil)
-      end
-      @target.prefill(ids.slice(pos,stop-pos)) do |first,n|
-        begin
-          timings&.advance_prompt(n)
-        rescue Cancelled
-          # The drafter may have skipped the prefix of this batch in
-          # anticipation of a sliding window that will never arrive.
-          if @drafter
-            @target.rewind(0,nil)
-            @drafter.rewind(nil)
-            self.checkpoints = {}
-          end
-          raise
-        end
-        next unless @drafter
-        offset = [stop-2048-first,0].max
-        retained = [n-2048,0].max
-        (offset...n).step(32) do |i|
-          @drafter.inject(first+i,[32,n-i].min,source_row:i-retained)
-        end
-      end
+    def prepare_sampling(sampling, _ids) = sampling
+    def begin_prompt; end
+    def release_device; end
+
+    def release_graph
+      release_device
+      @configuration = @target = @drafter = nil
+      self.checkpoints = {}
     end
 
-    # Steps the last prompt token and decodes up to limit tokens.
-    def decode(ids, boundary, limit, sampling, seed, timings, &emit)
-      rng = Random.new(seed)
-      @target.langfix_phase = LangFixPhase.new(@vocab,ids) if @langfix
-      row = @target.step(ids.last)
-      token = sampling.sample(row,rng)
-      @drafter&.inject(boundary,1,defer:true)
-      timings&.finish_prompt
-      if @drafter
-        adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
-        DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
-                       Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
-      else
-        limit.times do |i|
-          break if Vocab.eog?(@vocab,token)
-          yield token
-          sampling = sampling.after_token(token)
-          token = sampling.sample(@target.step(token),rng) if i+1 < limit
-        end
+    # Replacing the table returns slots that no checkpoint uses any more.
+    def checkpoints=(table)
+      if @spill
+        live = table.values.map { |slot,_| slot.first }
+        @checkpoints.each_value { |slot,_| @spill.release(slot.first) unless live.include?(slot.first) }
       end
+      @checkpoints = table
     end
 
-    def bind(sampling,prompt_tokens)
-      # Record the long-prompt schedules once; the same graphs accept short tails.
-      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
-      candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
-      key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
-      return if key == @configuration
-      park(@session_limit) if @target
-      release_graph
-      @lifetime = Compute::Lifetime.new
-      draft = DraftGraph.new(@draft,8,target:@model) if @draft
-      Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
-                         taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
-                         lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
-        @target = target
-        target.images = @images if @images
-        draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
-      end
-      @configuration = key
+    def states = [@target, @drafter].compact
+
+    # The snapshots of the target and the drafter. In a file they share one
+    # slot; the metadata and the range lengths stay in memory.
+    def snapshot
+      snapshots = states.map(&:snapshot)
+      return [nil, snapshots] unless @file_backed
+      parts = snapshots.flat_map(&:first)
+      @spill ||= SpillFile.new(state_bytes)
+      [[@spill.store(parts), parts.map(&:bytesize)], snapshots.map { |part, meta| [part.size, meta] }]
+    end
+
+    # Position 0 has no checkpoint: nil states reset the target and drafter.
+    def saved_state(entry)
+      return [] unless entry
+      slot, snapshots = entry
+      return snapshots unless slot
+      parts = @spill.load(*slot)
+      snapshots.map { |count, meta| [parts.shift(count), meta] }
+    end
+
+    def restore(position, entry)
+      target, draft = saved_state(entry)
+      @target.rewind(position,target)
+      @drafter&.rewind(draft)
     end
 
     def reusable(tokens, checkpoints, ids, boundary)
@@ -269,25 +215,22 @@ module Citron
       park unless entry.key && entry.key == @key
       @target.transfer_kv(position,entry.kv,entry.tokens.size)
       @target.tokens.replace(entry.tokens.first(position))
-      state = position == entry.tokens.size ? [entry.target,entry.draft] : entry.checkpoints.fetch(position)
-      target,draft = saved_state(state)
-      @target.rewind(position,target)
-      @drafter&.rewind(draft)
+      restore(position, position == entry.tokens.size ? entry.state : entry.checkpoints.fetch(position))
       self.checkpoints = {}
       @checkpoints = entry.checkpoints.select { |n,_| n <= position }
-      @checkpoints.each_value { |t,_| @spill.retain(t.first) } if @file_backed
+      @checkpoints.each_value { |slot,_| @spill.retain(slot.first) } if @file_backed
     ensure
       discard(entry)
     end
 
-    def state_bytes = @target.state_bytes + (@drafter&.state_bytes || 0)
+    def state_bytes = states.sum(&:state_bytes)
     def parked_bytes = @parked.sum(&:bytes)
 
     def discard(entry)
       return unless @file_backed
       entry.kv.close
-      @spill.release(entry.target.first)
-      entry.checkpoints.each_value { |target,_| @spill.release(target.first) }
+      @spill.release(entry.state.first.first)
+      entry.checkpoints.each_value { |slot,_| @spill.release(slot.first) }
     end
 
     def trim_parked(count, reserved_bytes)
@@ -313,18 +256,18 @@ module Citron
       begin
         @target.transfer_kv(tokens.size,kv)
         if tip
-          target,draft = tip
-          @spill&.retain(target.first)
+          state = tip
+          @spill&.retain(state.first.first)
           points[tokens.size] = tip
         else
-          target,draft = snapshot
+          state = snapshot
         end
-        points.each_value { |state,_| @spill.retain(state.first) } if @file_backed
+        points.each_value { |slot,_| @spill.retain(slot.first) } if @file_backed
       rescue StandardError
         kv.close if @file_backed
         raise
       end
-      @parked << Parked.new(@key,tokens.dup,kv,target,draft,points,bytes)
+      @parked << Parked.new(@key,tokens.dup,kv,state,points,bytes)
     end
 
     # The gap between neighboring checkpoints may grow with their distance from

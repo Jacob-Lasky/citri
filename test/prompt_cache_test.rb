@@ -1,10 +1,25 @@
 require 'minitest/autorun'
-require 'minitest/mock'
 require_relative '../lib/citron/prompt_cache'
 
 class PromptCacheTest < Minitest::Test
-  # Model the distinction between position-indexed attention rows and recurrent
-  # state, which can rewind only to a saved boundary.
+  # The smallest engine: bind keeps one target; prefill writes its rows.
+  class Cache < Citron::PromptCache
+    def initialize(target, capacity = 1 << 20, **options)
+      super(capacity, **options)
+      @fake = target
+    end
+
+    private
+
+    def bind(*) = @target ||= @fake
+
+    def prefill_segment(ids, pos, stop, timings)
+      @target.prefill(ids.slice(pos, stop-pos)) { |_, n| timings&.advance_prompt(n) }
+    end
+  end
+
+  # Position-indexed attention rows and recurrent state, which can rewind
+  # only to a saved boundary. Snapshots hold the position and the token sum.
   class Target
     attr_reader :tokens
     def initialize
@@ -12,114 +27,208 @@ class PromptCacheTest < Minitest::Test
     end
     def position = @tokens.size
     def state_bytes = 16
-    def kv_bytes(n) = 8*n
-    def snapshot = position
-    def rewind(n,state)
-      raise 'wrong checkpoint' unless (state || 0) == n
-      @tokens.slice!(n..)
-      raise 'wrong attention rows' unless @rows.first(n) == @tokens
-    end
+    def kv_bytes(n) = n*8
+    def snapshot = [[[position,@tokens.sum].pack('Q2')],@tokens.last]
+
     def prefill(ids)
-      n = position
-      @rows[n,ids.size] = ids
+      pos = position
+      @rows[pos,ids.size] = ids
       @tokens.concat(ids)
-      yield n,ids.size
+      yield pos,ids.size
     end
-    def transfer_kv(n, data, stored_tokens=nil)
-      if stored_tokens
-        @rows = data.first(n)
+
+    def rewind(n,saved)
+      @tokens.slice!(n..)
+      raise 'wrong KV' unless @tokens == @rows.first(n)
+      raise 'wrong checkpoint' unless n.zero? || saved == snapshot
+    end
+
+    def transfer_kv(n,kv,stored_tokens=nil)
+      if kv.is_a?(Array)
+        stored_tokens ? @rows = kv.first(n) : kv.concat(@rows.first(n))
+      elsif stored_tokens
+        raise 'unexpected named file' if File.exist?(kv.path)
+        raise 'wrong size' unless kv.size == kv_bytes(stored_tokens)
+        @rows = kv.pread(kv_bytes(n),0).unpack('Q*')
       else
-        data.concat(@rows.first(n))
+        kv.pwrite(@rows.first(n).pack('Q*'),0)
       end
     end
   end
 
-  def setup
-    @sampling = Citron::Sampling.new
+  def cache(target = Target.new, storage: :file, **options) = Cache.new(target, storage: storage, **options)
+
+  def warm(c,key,ids,reuse:true)
+    c.generate(ids,0,sampling:nil,seed:1,reuse:reuse,key:key)
+    c.cached_tokens
   end
 
-  def test_wide_prefill_uses_expert_geometry_not_display_name
-    meta = {'general.file_type'=>23, 'general.name'=>'Bf16', 'qwen4exp.embedding_length'=>2048,
-            'qwen4exp.expert_feed_forward_length'=>512, 'qwen4exp.expert_count'=>256, 'qwen4exp.expert_used_count'=>8}
-    tensor = Struct.new(:type)
-    model = Struct.new(:metadata,:tensors).new(meta, {'blk.0.ffn_gate_exps.weight'=>tensor.new('IQ2_XXS'),
-                                                     'blk.0.ffn_down_exps.weight'=>tensor.new('IQ3_S')})
-    assert_equal 768, Citron::Qwen4.prefill_batch(32767,model:model)
-    assert_equal 4096, Citron::Qwen4.prefill_batch(32768,model:model)
-    assert_equal 4096, Citron::Qwen4.prefill_batch(262144,model:model,verifier:true)
-    assert_equal 128, Citron::Qwen4.prefill_batch(65536,model:model,looped:true)
-    meta['qwen4exp.expert_count'] = 128
-    assert_equal 512, Citron::Qwen4.prefill_batch(65536,model:model,verifier:true)
-  end
-
-  def test_vulkan_kv_chunks
-    skip unless ENV['CITRON_VULKAN_MODEL'] && defined?(Citron::Compute::Context)
-    vk = Citron::Compute
-    io = Citron::SpillFile.open
-    vk.open(4096,File.expand_path('../build/prepare.spv',__dir__)) do |ctx,arena|
-      # A final partial chunk and a nonzero file offset exercise both cursors.
-      bytes = (1..37).to_a.pack('L*')
-      arena[0,bytes.size] = bytes
-      vk.check(vk.upload(ctx))
-      vk::TransferArena.new(ctx,[[0,16]])
-      vk.transfer_kv(ctx,0,0,64,bytes.size,io.fileno,11,false)
-      assert_equal bytes,io.pread(bytes.size,11)
-      vk.transfer_kv(ctx,512,0,64,bytes.size,io.fileno,11,true)
-      assert_equal bytes,vk.transfer_kv(ctx,512,0,64,bytes.size,nil,nil,false)
-      io.truncate(11+bytes.size-1)
-      assert_raises(IOError) { vk.transfer_kv(ctx,512,0,64,bytes.size,io.fileno,11,true) }
-    end
-  ensure
-    io&.close
-  end
-
-  def test_vulkan_session_restore
-    path = ENV['CITRON_VULKAN_MODEL']
-    skip unless path && defined?(Citron::Compute::Context)
+  def each_storage
     [:file,:ram].each do |storage|
-      c = Citron::PromptCache.new(Citron::GGUF.new(path),nil,4096,sessions:2,storage:storage)
-      # Exercise a full prompt batch and a tail before switching sessions.
-      a = Array.new(69) { |i| 100+i }
-      assert_equal 0,warm(c,a,'a')
-      target = c.instance_variable_get(:@target)
-      expected = [a.last,3].map { |id| target.step(id) }
-      assert_equal 0,warm(c,a.reverse,'b')
-      kv = c.instance_variable_get(:@parked).first.kv
-      if storage == :file
-        assert_kind_of File,kv
-        assert_equal target.kv_bytes(a.size+1),kv.size
-        refute File.exist?(kv.path)
-      else
-        assert_kind_of Array,kv
-        assert_nil c.instance_variable_get(:@spill)
-      end
-      # First restore a shorter prefix, then the live end of the sequence.
-      assert_equal a.size-1,warm(c,a,'a')
-      assert_equal expected.first,target.step(a.last)
-      assert_equal a.size-1,warm(c,a.reverse,'b')
-      assert_equal a.size,warm(c,a+[3],'a')
-      assert_equal expected.last,target.step(3)
+      c = yield storage
     ensure
       c&.close
     end
   end
 
-  def test_cached_wide_tails_cover_aligned_remainders_without_changing_short_schedules
-    graph = Citron::Qwen4PromptGraph
-    [16,511,1024,4095].each do |first|
-      modes = graph.tail_modes(4096,first,cached:true)
-      widths, slots = modes.transpose
-      assert_equal widths.uniq.sort.reverse, widths
-      assert_equal slots.uniq, slots
-      short = graph.tail_modes(4096,first).select { |w,_| w < 128 }
-      assert_equal short, modes.select { |w,_| w < 128 }
-      (0...4096).step(128) do |n|
-        assert_equal 0, widths.take_while { |w| w >= 128 }.reduce(n) { |left,w| left % w }
-      end
-      assert_empty [2048,1024,512,256,128] - widths
+  def test_live_session_rewinds_and_extends_without_spilling_kv
+    target = Target.new
+    def target.transfer_kv(*) = raise('unexpected KV transfer')
+    c = cache(target)
+    assert_equal 0,warm(c,'a',[1,2,3])
+    target.prefill([3,4,5]) {} # Simulate decoding past the prompt checkpoint.
+    assert_equal 2,warm(c,'a',[1,2,3,4,6,7])
+    assert_equal 5,warm(c,'a',[1,2,3,4,6,7,8])
+  ensure
+    c&.close
+  end
+
+  def test_four_sessions_restore_exact_rows_and_evict_the_least_recently_used
+    each_storage do |storage|
+      c = cache(storage: storage)
+      %w[A B C D].each { |k| assert_equal 0,warm(c,k,[1,k.ord,3]) }
+      assert_equal 2,warm(c,'A',[1,'A'.ord,9])
+      assert_equal 0,warm(c,'E',[1,'E'.ord,3])
+      assert_equal 2,warm(c,'C',[1,'C'.ord,3])
+      assert_equal 0,warm(c,'B',[1,'B'.ord,3])
+      c
     end
-    refute_includes graph.tail_modes(4096,511).map(&:first), 2048
-    assert_equal graph.tail_modes(512,511), graph.tail_modes(512,511,cached:true)
+  end
+
+  def test_session_eviction_and_close
+    c = cache(sessions:3)
+    %w[a b c].each { |k| assert_equal 0,warm(c,k,[1,k.ord,3]) }
+    parked = c.instance_variable_get(:@parked)
+    a,b = parked.map(&:kv)
+    assert_equal 2,warm(c,'a',[1,97,4])
+    assert a.closed?
+    refute b.closed?
+    assert_equal 0,warm(c,'d',[5,6,7])
+    assert b.closed?
+    assert_equal 0,warm(c,'b',[1,98,3])
+    files = parked.map(&:kv)
+    c.close
+    assert files.all?(&:closed?)
+  end
+
+  def test_branch_uses_valid_checkpoint_and_discards_abandoned_suffix
+    each_storage do |storage|
+      c = cache(storage: storage)
+      ids = (0...17000).to_a
+      assert_equal 0,warm(c,nil,ids)
+      edit = ids.dup
+      edit[12000] = -1
+      assert_equal 8192,warm(c,nil,edit)
+      assert_equal edit.size-1,warm(c,nil,edit)
+      assert_equal 0,warm(c,nil,edit,reuse:false)
+      c
+    end
+  end
+
+  def test_shared_checkpoint_survives_unkeyed_branch
+    each_storage do |storage|
+      c = cache(storage: storage, sessions:2)
+      a = Array.new(20000,1)
+      b = Array.new(20000,2)
+      b[0,9000] = a.first(9000)
+      assert_equal 0,warm(c,nil,a)
+      assert_equal 8192,warm(c,nil,b)
+      assert_equal 19999,warm(c,nil,a)
+      assert_equal 19999,warm(c,nil,b)
+      assert_equal 8192,warm(c,nil,a.first(10000))
+      c
+    end
+  end
+
+  def test_zero_host_budget_retains_only_live_state
+    each_storage do |storage|
+      c = cache(storage: storage, ram_mib:0)
+      assert_equal 0,warm(c,'A',[1,2,3])
+      assert_equal 2,warm(c,'A',[1,2,3,4])
+      assert_equal 0,warm(c,'B',[1,2,3])
+      assert_equal 0,warm(c,'A',[1,2,3])
+      c
+    end
+  end
+
+  def test_parked_kv_counts_toward_budget
+    c = cache(ram_mib:1)
+    ids = Array.new(40000,1)
+    %w[a b c].each { |k| assert_equal 0,warm(c,k,ids) }
+    assert_equal ['b'],c.instance_variable_get(:@parked).map(&:key)
+    assert_equal 39999,warm(c,'b',ids)
+    assert_equal 0,warm(c,'a',ids)
+  ensure
+    c&.close
+  end
+
+  def test_automatic_restore_of_a_parked_unkeyed_sequence
+    each_storage do |storage|
+      c = cache(storage: storage)
+      assert_equal 0,warm(c,nil,[1,2,3,4])
+      assert_equal 0,warm(c,nil,[5,6,7,8])
+      assert_equal 3,warm(c,nil,[1,2,3,9])
+      c
+    end
+  end
+
+  def test_file_is_unlinked_and_slots_are_reused
+    spill = Citron::SpillFile.new(8)
+    assert_empty Dir.glob(File.join(Dir.tmpdir, "citron-#{Process.pid}-*"))
+    a = spill.store(['abc','defgh'])
+    b = spill.store(['12345678'])
+    assert_equal ['abc','defgh'], spill.load(a,[3,5])
+    assert_equal ['12345678'], spill.load(b,[8])
+    spill.release(a)
+    assert_equal a, spill.store(['zzzzzzzz'])
+    assert_equal ['zzzzzzzz'], spill.load(a,[8])
+  ensure
+    spill&.close
+  end
+
+  def test_target_and_draft_share_one_checkpoint_slot
+    target = Struct.new(:state_bytes,:snapshot).new(8,[['abcd','efgh'],[9,8,7]])
+    draft = Struct.new(:state_bytes,:snapshot).new(6,[['ij','klmn'],[7,19]])
+    c = Cache.new(target, 4096, storage: :file)
+    c.instance_variable_set(:@target,target)
+    c.instance_variable_set(:@drafter,draft)
+    c.send(:checkpoint,19)
+    entry = c.instance_variable_get(:@checkpoints).fetch(19)
+    assert_equal 'abcdefghijklmn',c.instance_variable_get(:@spill).instance_variable_get(:@io).pread(14,0)
+    assert_equal [target.snapshot,draft.snapshot],c.send(:saved_state,entry)
+  ensure
+    c&.close
+  end
+
+  def test_checkpoints_round_trip_through_the_file
+    target = Struct.new(:position) do
+      def state_bytes = 32
+      def snapshot = [[format('%032d',position)], "history #{position}"]
+    end.new
+    c = cache(target)
+    c.instance_variable_set(:@target,target)
+    [8192, 16384, 20000].each do |pos|
+      target.position = pos
+      c.send(:checkpoint, pos)
+    end
+    table = c.instance_variable_get(:@checkpoints)
+    # Only the newest position survives among non-multiples of the spacing.
+    assert_equal [8192, 16384, 20000], table.keys
+    table.each do |pos, entry|
+      assert_equal [[[format('%032d', pos)], "history #{pos}"]], c.send(:saved_state, entry)
+    end
+    # A newer non-multiple replaces 20000 and reuses its slot.
+    slot = table[20000].first.first
+    target.position = 24000
+    c.send(:checkpoint, 24000)
+    table = c.instance_variable_get(:@checkpoints)
+    assert_equal [8192, 16384, 24000], table.keys
+    assert_equal slot, table[24000].first.first
+    assert_equal [format('%032d', 24000)], c.send(:saved_state, table[24000]).first.first
+    # Rewinding to the start finds no checkpoint and resets the target.
+    assert_equal [], c.send(:saved_state, table[0])
+  ensure
+    c&.close
   end
 
   # Checkpoints thin out with distance from the tail. The kept set stays valid
@@ -145,82 +254,6 @@ class PromptCacheTest < Minitest::Test
         nearest = ([0] + set.select { |n| n <= r }).max
         assert_operator r-nearest, :<=, [spacing, growth*(tail-r)].max
       end
-    end
-  end
-
-  def with_cache(sessions: 4, ram_mib: 8192)
-    cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib)
-    open = ->(*, **, &ready) { ready.call(Target.new) }
-    Citron::Qwen4Verifier.stub(:open, open) { yield cache }
-  ensure
-    cache.close
-  end
-
-  def warm(cache, ids, key=nil, reuse:true)
-    cache.generate(ids,0,sampling:@sampling,seed:1,reuse:reuse,key:key)
-    cache.cached_tokens
-  end
-
-  def test_wide_cached_graph_keeps_large_tails_after_a_short_first_request
-    [31,511,1025,3969].each do |tokens|
-      modes = Citron::Qwen4PromptGraph.tail_modes(4096,tokens)
-      widths, slots = modes.transpose
-      assert_equal widths.uniq.sort.reverse, widths
-      assert_includes widths, 3968
-      assert_includes widths, 1024
-      assert_includes widths, 256
-      assert_equal slots.uniq, slots
-      assert_empty slots & [Citron::Compute::SAVE_STATE,Citron::Compute::LOAD_STATE]
-    end
-  end
-
-  def test_four_sessions_restore_exact_rows_and_evict_the_least_recently_used
-    with_cache do |cache|
-      %w[A B C D].each { |k| assert_equal 0,warm(cache,[1,k,3],k) }
-      assert_equal 2,warm(cache,[1,'A',9],'A')
-      assert_equal 0,warm(cache,[1,'E',3],'E')
-      assert_equal 2,warm(cache,[1,'C',3],'C')
-      assert_equal 0,warm(cache,[1,'B',3],'B')
-    end
-  end
-
-  def test_branch_uses_valid_checkpoint_and_discards_abandoned_suffix
-    with_cache do |cache|
-      ids = (0...17000).to_a
-      assert_equal 0,warm(cache,ids)
-      edit = ids.dup
-      edit[12000] = -1
-      assert_equal 8192,warm(cache,edit)
-      assert_equal edit.size-1,warm(cache,edit)
-      assert_equal 0,warm(cache,edit,reuse:false)
-    end
-  end
-
-  def test_zero_host_budget_retains_only_live_state
-    with_cache(ram_mib:0) do |cache|
-      assert_equal 0,warm(cache,[1,2,3],'A')
-      assert_equal 2,warm(cache,[1,2,3,4],'A')
-      assert_equal 0,warm(cache,[1,2,3],'B')
-      assert_equal 0,warm(cache,[1,2,3],'A')
-    end
-  end
-
-  def test_parked_sessions_share_one_host_budget
-    with_cache(ram_mib:1) do |cache|
-      ids = Array.new(27000,7)
-      %w[A B C D].each { |key| assert_equal 0,warm(cache,ids,key) }
-      assert_equal ids.size-1,warm(cache,ids,'C')
-      assert_equal 0,warm(cache,ids,'A')
-    end
-  end
-
-  def test_automatic_restore_and_model_graph_change
-    with_cache do |cache|
-      assert_equal 0,warm(cache,[1,2,3,4])
-      assert_equal 0,warm(cache,[5,6,7,8])
-      assert_equal 3,warm(cache,[1,2,3,9])
-      @sampling = Citron::Sampling.new(temperature:0.5,top_k:4)
-      assert_equal 3,warm(cache,[1,2,3,4])
     end
   end
 end
