@@ -2,11 +2,11 @@ require 'rack'
 require 'rackup'
 require_relative 'open_ai'
 
-module Citron
+module Citri
   # Serves an engine over HTTP, with the llama.cpp chat UI at /.
   module Server
     ROOT = File.expand_path('../..', __dir__)
-    UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.join(ROOT, p) }.freeze
+    UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citri-ui/dist].map { |p| File.join(ROOT, p) }.freeze
     MIME_TYPES = {'.webmanifest' => 'application/manifest+json', '.mjs' => 'application/javascript', '.wasm' => 'application/wasm'}.freeze
 
     def self.ui_dir
@@ -33,7 +33,7 @@ module Citron
       url_host = host.include?(':') ? "[#{host}]" : host
       Rackup::Handler::WEBrick.run(app, Host: host, Port: port, AccessLog: []) do |server|
         %w[INT TERM].each { |signal| trap(signal) { server.shutdown } }
-        warn "Citron chat UI at http://#{url_host}:#{port}/"
+        warn "Citri chat UI at http://#{url_host}:#{port}/"
       end
     end
   end

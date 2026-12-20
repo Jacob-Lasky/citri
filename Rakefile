@@ -1,10 +1,10 @@
 LLAMA_SRC = 'deps/llama.cpp'
 
-desc 'Prepare the bundled llama.cpp chat UI for citron --listen'
+desc 'Prepare the bundled llama.cpp chat UI for citri --listen'
 task :chat_ui do
   abort 'Initialize llama.cpp with git submodule update --init' unless File.file?("#{LLAMA_SRC}/CMakeLists.txt")
   src = File.expand_path(LLAMA_SRC)
-  dest = File.expand_path('build/citron-ui')
+  dest = File.expand_path('build/citri-ui')
   mkdir_p dest
   Dir.chdir(src) do
     sh 'cmake', "-DLLAMA_SOURCE_DIR=#{src}", "-DUI_SOURCE_DIR=#{src}/ui/apps/chat",

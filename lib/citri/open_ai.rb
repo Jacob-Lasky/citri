@@ -2,7 +2,7 @@ require 'json'
 require 'securerandom'
 require_relative 'cancelled'
 
-module Citron
+module Citri
   # An OpenAI-compatible Rack application for engines that include it. This
   # module handles routing, JSON, the fields every engine treats alike, SSE
   # framing and timings. The engine provides:
@@ -111,7 +111,7 @@ module Citron
       @openai_created ||= Time.now.to_i
       route = env['PATH_INFO'].to_s
       method = env['REQUEST_METHOD']
-      model = {id: model_id, object: 'model', created: @openai_created, owned_by: 'citron'}
+      model = {id: model_id, object: 'model', created: @openai_created, owned_by: 'citri'}
       result = case route
                when '/health' then {status: 'ok'}
                when '/props' then {role: 'model', model_alias: model_id, total_slots: 1}.merge(properties)
@@ -135,7 +135,7 @@ module Citron
     rescue ArgumentError => e
       openai_error(400, e.message)
     rescue StandardError => e
-      warn "citron: #{e.full_message}"
+      warn "citri: #{e.full_message}"
       openai_error(500, 'Inference failed')
     end
 
@@ -197,7 +197,7 @@ module Citron
         SLOT.synchronize do
           reason, cached = complete(prepared, request, limit, timings, &emit)
           stats = timings.to_h
-          warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
+          warn format("citri %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
                       stats[:predicted_n], stats[:predicted_per_second])
           usage = {prompt_tokens: prompt_tokens, prompt_tokens_details: {cached_tokens: cached},
@@ -240,7 +240,7 @@ module Citron
         rescue Cancelled
           raise
         rescue StandardError => e
-          warn "citron: #{e.full_message}"
+          warn "citri: #{e.full_message}"
           send_event.call(error: {type: 'server_error', message: 'Inference failed'})
           write.call("data: [DONE]\n\n")
           next

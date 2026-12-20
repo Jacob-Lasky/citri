@@ -1,5 +1,5 @@
-module Citron
-  # The citron command. Launcher options select and serve an engine; every
+module Citri
+  # The citri command. Launcher options select and serve an engine; every
   # other option becomes a keyword argument of the engine's constructor, as in
   # Plack::Runner: --name VALUE and --name=VALUE give name: "VALUE",
   # --enable-name and --disable-name give name: true and false.
@@ -8,9 +8,9 @@ module Citron
     ENDPOINT = /\A(?:[0-9]+|(?:[\w.-]+|\[[^\[\]\s]+\]):[0-9]+)\z/
 
     USAGE = <<~TEXT
-      Usage: citron -e ENGINE [engine options] < PROMPT.txt
-             citron -e ENGINE --listen [PORT|HOST:PORT] [engine options]
-             citron -e ENGINE --help
+      Usage: citri -e ENGINE [engine options] < PROMPT.txt
+             citri -e ENGINE --listen [PORT|HOST:PORT] [engine options]
+             citri -e ENGINE --help
 
       Launcher options:
           -e, --engine NAME        Engine to load, such as Qwen4/RX7900XTX
@@ -27,7 +27,7 @@ module Citron
 
     def load_engine(name)
       raise ArgumentError, "invalid engine name: #{name}" unless NAME.match?(name)
-      require "citron/engine/#{name.downcase}"
+      require "citri/engine/#{name.downcase}"
       Engine.const_get(name.gsub('/', '::'), false)
     end
 
@@ -73,7 +73,7 @@ module Citron
     def help(klass)
       text = USAGE.dup
       return text unless klass.respond_to?(:valid_options)
-      text << "\nOptions of #{klass.name.delete_prefix('Citron::Engine::').gsub('::', '/')}:\n"
+      text << "\nOptions of #{klass.name.delete_prefix('Citri::Engine::').gsub('::', '/')}:\n"
       width = klass.valid_options.keys.map(&:size).max
       klass.valid_options.each { |name, description| text << format("    %-*s  %s\n", width, name, description) }
       text
@@ -84,7 +84,7 @@ module Citron
       $LOAD_PATH.unshift(*launcher[:includes].map { |dir| File.expand_path(dir) })
       unless launcher[:engine]
         return puts(USAGE) if launcher[:help]
-        abort "citron: select an engine with -e NAME\n\n#{USAGE}"
+        abort "citri: select an engine with -e NAME\n\n#{USAGE}"
       end
       klass = load_engine(launcher[:engine])
       return puts(help(klass)) if launcher[:help]
@@ -97,9 +97,9 @@ module Citron
         complete_stdin(engine)
       end
     rescue LoadError => e
-      abort "citron: cannot load engine #{launcher[:engine]} (#{e.message}); install its gem or add its lib with -I"
+      abort "citri: cannot load engine #{launcher[:engine]} (#{e.message}); install its gem or add its lib with -I"
     rescue ArgumentError => e
-      abort "citron: #{e.message}"
+      abort "citri: #{e.message}"
     rescue Interrupt
       exit 130
     ensure
@@ -111,7 +111,7 @@ module Citron
       prompt = $stdin.binmode.read.force_encoding('UTF-8')
       request = {messages: [{role: 'user', content: prompt}], stream: true}
       LocalClient.new(engine).post('/v1/chat/completions', request) do |event|
-        abort "citron: #{event.dig('error', 'message')}" if event['error']
+        abort "citri: #{event.dig('error', 'message')}" if event['error']
         delta = event.dig('choices', 0, 'delta') || {}
         $stderr.write(delta['reasoning_content']) if delta['reasoning_content']
         $stdout.write(delta['content']) if delta['content']
@@ -119,7 +119,7 @@ module Citron
       end
       $stdout.puts
     rescue LocalClient::Error => e
-      abort "citron: #{e.message}"
+      abort "citri: #{e.message}"
     end
   end
 end

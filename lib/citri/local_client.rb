@@ -2,7 +2,7 @@ require 'json'
 require 'rack'
 require 'rack/mock_request'
 
-module Citron
+module Citri
   # Calls a Rack engine in process, with the same JSON and server-sent events
   # a remote client would read, but no socket.
   class LocalClient

@@ -1,13 +1,13 @@
 require 'tmpdir'
 require_relative 'cancelled'
 
-module Citron
+module Citri
   # File-backed checkpoints spill to a file in TMPDIR that is unlinked as soon as
   # it is opened: they cost disk space instead of memory, and the space is
   # freed whenever the process exits. The page cache keeps recent ones warm.
   class SpillFile
     def self.open
-      path = File.join(Dir.tmpdir,"citron-#{Process.pid}-#{Random.rand(1<<32).to_s(16)}")
+      path = File.join(Dir.tmpdir,"citri-#{Process.pid}-#{Random.rand(1<<32).to_s(16)}")
       io = File.open(path,File::RDWR|File::CREAT|File::EXCL,0600)
       File.unlink(path)
       io
@@ -74,7 +74,7 @@ module Citron
   # is [parts, meta]: byte strings the cache may store in a file, and
   # whatever the engine needs to restore them. A nil state resets.
   class PromptCache
-    Cancelled = Citron::Cancelled
+    Cancelled = Citri::Cancelled
     SPACING = 8192
     Parked = Struct.new(:key, :tokens, :kv, :state, :checkpoints, :bytes)
     attr_reader :cached_tokens

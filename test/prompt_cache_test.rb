@@ -1,9 +1,9 @@
 require 'minitest/autorun'
-require_relative '../lib/citron/prompt_cache'
+require_relative '../lib/citri/prompt_cache'
 
 class PromptCacheTest < Minitest::Test
   # The smallest engine: bind keeps one target; prefill writes its rows.
-  class Cache < Citron::PromptCache
+  class Cache < Citri::PromptCache
     def initialize(target, capacity = 1 << 20, **options)
       super(capacity, **options)
       @fake = target
@@ -173,8 +173,8 @@ class PromptCacheTest < Minitest::Test
   end
 
   def test_file_is_unlinked_and_slots_are_reused
-    spill = Citron::SpillFile.new(8)
-    assert_empty Dir.glob(File.join(Dir.tmpdir, "citron-#{Process.pid}-*"))
+    spill = Citri::SpillFile.new(8)
+    assert_empty Dir.glob(File.join(Dir.tmpdir, "citri-#{Process.pid}-*"))
     a = spill.store(['abc','defgh'])
     b = spill.store(['12345678'])
     assert_equal ['abc','defgh'], spill.load(a,[3,5])
@@ -235,9 +235,9 @@ class PromptCacheTest < Minitest::Test
   # as the tail advances, so a dropped position is never needed again, and a
   # rewind of d tokens re-prefills at most max(SPACING, GROWTH*d) tokens.
   def test_checkpoints_thin_out_geometrically_from_the_tail
-    spacing = Citron::PromptCache::SPACING
-    growth = Citron::PromptCache::GROWTH
-    thin = Citron::PromptCache.method(:thin_checkpoints)
+    spacing = Citri::PromptCache::SPACING
+    growth = Citri::PromptCache::GROWTH
+    thin = Citri::PromptCache.method(:thin_checkpoints)
     {32 => 12, 128 => 16}.each do |blocks,limit|
       set = []
       tails = (1..blocks).flat_map { |i| [i*spacing-1234, i*spacing] }

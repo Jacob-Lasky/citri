@@ -2,15 +2,15 @@ require 'minitest/autorun'
 require 'stringio'
 require 'tmpdir'
 require 'rack/mock_request'
-require_relative '../lib/citron/open_ai'
-require_relative '../lib/citron/server'
-require_relative '../lib/citron/launcher'
-require_relative '../lib/citron/local_client'
+require_relative '../lib/citri/open_ai'
+require_relative '../lib/citri/server'
+require_relative '../lib/citri/launcher'
+require_relative '../lib/citri/local_client'
 
 class OpenAITest < Minitest::Test
   # Each prompt character is a token; generation yields the given pieces.
   class Engine
-    include Citron::OpenAI
+    include Citri::OpenAI
     Prepared = Struct.new(:prompt_tokens, :request)
     attr_reader :model_id, :context_size, :default_seed, :max_output_tokens, :requests
     attr_accessor :pieces, :failure
@@ -151,14 +151,14 @@ class OpenAITest < Minitest::Test
     socket.define_singleton_method(:close) { }
     quiet { body.call(socket) }
     assert_equal 2, writes
-    refute Citron::OpenAI::SLOT.locked?
+    refute Citri::OpenAI::SLOT.locked?
   end
 
   def test_server_routes_api_and_ui_files
     Dir.mktmpdir do |ui|
       File.write(File.join(ui, 'index.html'), '<html>')
       File.write(File.join(ui, 'app.webmanifest'), '{}')
-      app = Citron::Server.app(Engine.new, ui)
+      app = Citri::Server.app(Engine.new, ui)
       status, headers, body = app.call(Rack::MockRequest.env_for('/'))
       assert_equal [200, 'text/html', '<html>'], [status, headers['content-type'], (+'').tap { |s| body.each { |part| s << part } }]
       assert_equal 'application/manifest+json', app.call(Rack::MockRequest.env_for('/app.webmanifest'))[1]['content-type']
@@ -169,7 +169,7 @@ class OpenAITest < Minitest::Test
 
   def test_local_client_reads_streamed_and_buffered_replies
     engine = Engine.new(pieces: %w[he llo])
-    client = Citron::LocalClient.new(engine)
+    client = Citri::LocalClient.new(engine)
     text = +''
     quiet do
       client.post('/v1/chat/completions', messages: [{role: 'user', content: 'Hi'}], stream: true) do |event|
@@ -179,29 +179,29 @@ class OpenAITest < Minitest::Test
     assert_equal 'hello', text
     reply = quiet { client.post('/v1/completions', prompt: 'Hi') }
     assert_equal 'hello', reply.dig('choices', 0, 'text')
-    error = assert_raises(Citron::LocalClient::Error) { client.post('/v1/completions', prompt: '') }
+    error = assert_raises(Citri::LocalClient::Error) { client.post('/v1/completions', prompt: '') }
     assert_equal 'expected a nonempty text prompt', error.message
   end
 
   def test_event_parser_joins_partial_writes
     events = []
-    parser = Citron::LocalClient::EventParser.new { |data| events << data }
+    parser = Citri::LocalClient::EventParser.new { |data| events << data }
     "data: {\"a\":1}\n\ndata: [DONE]\n\n".each_char { |c| parser.write(c) }
     assert_equal ['{"a":1}', '[DONE]'], events
   end
 
   def test_launcher_options
-    launcher, options = Citron::Launcher.parse(%w[-e Qwen4/Mac -I ../x -m unsloth:iq1s --cpu-threads 6 --hybrid-experts=auto
+    launcher, options = Citri::Launcher.parse(%w[-e Qwen4/Mac -I ../x -m unsloth:iq1s --cpu-threads 6 --hybrid-experts=auto
                                                  --enable-mtp --disable-langfix --listen 9000])
     assert_equal({includes: ['../x'], engine: 'Qwen4/Mac', listen: '9000'}, launcher)
     assert_equal({model: 'unsloth:iq1s', cpu_threads: '6', hybrid_experts: 'auto', mtp: true, langfix: false}, options)
-    assert_equal true, Citron::Launcher.parse(%w[--listen --model m]).first[:listen]
-    assert_equal ['127.0.0.1', 9000], Citron::Launcher.endpoint('9000')
-    assert_equal ['::1', 8081], Citron::Launcher.endpoint('[::1]:8081')
-    assert_equal ['127.0.0.1', 8080], Citron::Launcher.endpoint(true)
-    assert_raises(ArgumentError) { Citron::Launcher.endpoint('99999') }
-    assert_raises(ArgumentError) { Citron::Launcher.parse(%w[stray]) }
-    assert_raises(ArgumentError) { Citron::Launcher.load_engine('qwen4/mac') }
-    assert_raises(ArgumentError) { Citron::Launcher.load_engine('Qwen4/../Mac') }
+    assert_equal true, Citri::Launcher.parse(%w[--listen --model m]).first[:listen]
+    assert_equal ['127.0.0.1', 9000], Citri::Launcher.endpoint('9000')
+    assert_equal ['::1', 8081], Citri::Launcher.endpoint('[::1]:8081')
+    assert_equal ['127.0.0.1', 8080], Citri::Launcher.endpoint(true)
+    assert_raises(ArgumentError) { Citri::Launcher.endpoint('99999') }
+    assert_raises(ArgumentError) { Citri::Launcher.parse(%w[stray]) }
+    assert_raises(ArgumentError) { Citri::Launcher.load_engine('qwen4/mac') }
+    assert_raises(ArgumentError) { Citri::Launcher.load_engine('Qwen4/../Mac') }
   end
 end
