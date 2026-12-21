@@ -21,6 +21,7 @@ module Citri
   # complete runs with the slot held, one request at a time, and reports the
   # prompt and each token through timings. Output buffers text for it.
   module OpenAI
+    KEEPALIVE_SECONDS = 1
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
     ROUTES = %w[/v1 /props /slots /health /tools].freeze
     SLOT = Mutex.new
@@ -215,10 +216,18 @@ module Citri
     # A callable body: the server passes it the connection once the headers are sent.
     def stream_response(base, chat, include_usage, live_timings, generate, progress)
       body = proc do |stream|
+        lock = Mutex.new
         write = lambda do |data|
-          stream.write(data)
+          lock.synchronize { stream.write(data) }
         rescue Errno::EPIPE, Errno::ECONNRESET, IOError
           raise Cancelled
+        end
+        # The chat UI abandons a stream that sends nothing for a few seconds, as
+        # while the model loads or a long prompt fills; SSE comments keep it alive.
+        stop = Queue.new
+        keepalive = Thread.new do
+          write.call(": keepalive\n\n") while stop.pop(timeout: KEEPALIVE_SECONDS).nil?
+        rescue Cancelled
         end
         send_event = ->(obj) { write.call("data: #{JSON.generate(obj)}\n\n") }
         chunk = lambda do |field, value, finish, stats = nil|
@@ -251,6 +260,8 @@ module Citri
       rescue Cancelled
         # The client closed the stream.
       ensure
+        stop&.push(true)
+        keepalive&.join
         stream.close rescue nil
       end
       [200, {'content-type' => 'text/event-stream', 'cache-control' => 'no-cache'}, body]
