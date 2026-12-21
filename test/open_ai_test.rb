@@ -77,7 +77,8 @@ class OpenAITest < Minitest::Test
     env = Rack::MockRequest.env_for('/v1/completions', method: 'POST', input: '{', 'CONTENT_TYPE' => 'application/json')
     status, _, body = engine.call(env)
     assert_equal [400, 'Invalid JSON'], [status, JSON.parse(body.join).dig('error', 'message')]
-    assert_equal 404, post(engine, '/v1/completions', model: 'other', prompt: 'x')[0]
+    status, _, body = quiet { post(engine, '/v1/completions', model: 'other', prompt: 'x') }
+    assert_equal [200, 'fake'], [status, JSON.parse(body.is_a?(Array) ? body.join : body)['model']]
   end
 
   def test_stop_across_utf8_and_token_boundaries

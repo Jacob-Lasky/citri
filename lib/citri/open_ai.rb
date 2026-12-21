@@ -125,7 +125,8 @@ module Citri
                  return openai_error(415, 'Expected application/json') unless env['CONTENT_TYPE'].to_s.split(';').first == 'application/json'
                  data = JSON.parse(env['rack.input'].read.to_s)
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
-                 return openai_error(404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != model_id
+                 # The server has one model, so any model name selects it, as in
+                 # llama-server; many clients send a fixed name.
                  return completion(data, route == '/v1/chat/completions', env['HTTP_X_CONVERSATION_ID'])
                else return openai_error(404, 'Unknown endpoint')
                end
