@@ -140,6 +140,22 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  def test_partial_resume_keeps_parked_tail_for_full_return
+    each_storage do |storage|
+      c = cache(storage: storage, sessions: 4)
+      a = Array.new(20000,1)
+      b = Array.new(20000,2)
+      assert_equal 0,warm(c,nil,a)
+      assert_equal 0,warm(c,nil,b)
+      # Shorter branch sharing a prefix partially resumes parked a...
+      assert_equal 8192,warm(c,nil,a.first(10000))
+      assert_equal 19999,warm(c,nil,b)
+      # ...and the full a history must still hit, not re-prefill.
+      assert_equal 19999,warm(c,nil,a)
+      c
+    end
+  end
+
   def test_zero_host_budget_retains_only_live_state
     each_storage do |storage|
       c = cache(storage: storage, ram_mib:0)
