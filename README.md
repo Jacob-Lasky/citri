@@ -6,7 +6,7 @@ Citri is a runtime for a collection of inference engines, each running one model
 | --- | --- | --- |
 | [Qwen4 on Mac](https://github.com/kazuho/citri-qwen4-mac) | Apple silicon | `gem install citri-qwen4-mac` |
 | [Muse Glimmer 1.5 on RX 7900 XTX](https://github.com/kazuho/citri-museglimmer15-rx7900xtx) | Radeon RX 7900 XTX | `gem install citri-museglimmer15-rx7900xtx` |
-| Qwen4 on RX 7900 XTX (coming soon) | Radeon RX 7900 XTX and other RDNA3 Radeons | |
+| [Qwen4 on RX 7900 XTX](https://github.com/kazuho/citri-qwen4-rx7900xtx) | Radeon RX 7900 XTX | `gem install citri-qwen4-rx7900xtx` |
 
 Each engine's repository describes its models, what installing it needs, its options and its benchmarks. After installing an engine, start it with `citri --engine NAME --listen`, for example `citri --engine MuseGlimmer15/RX7900XTX --listen`.
 
