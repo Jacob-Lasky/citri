@@ -290,6 +290,48 @@ class OpenAITest < Minitest::Test
     assert_equal [14, 7], timings.to_h.values_at(:draft_n, :draft_n_accepted)
   end
 
+  def test_session_file_names_follow_llama_server
+    %w[chat chat.bin a.b-c_d 会話].each { |name| assert Citri::OpenAI.valid_filename?(name), name }
+    ['', 'a/b', 'a\\b', '../x', 'x..y', '.', 'a.', ' a', 'a ', "a\u0001", 'a:b', 'a*', 'a?', 'a"b', 'a<b', 'a|b',
+     "a\uFF0Eb", "a\u2215b", 'x' * 256, "\xff".b, nil, 3].each { |name| refute Citri::OpenAI.valid_filename?(name), name.inspect }
+  end
+
+  # The cache side of the slot actions, recording what the server asked.
+  class SlotCache
+    attr_reader :calls
+    def initialize = @calls = []
+    def fingerprint = 'fake'
+    def save_session(path) = (@calls << [:save, path]; [12, 345])
+    def restore_session(path)
+      raise ArgumentError, 'no such session' unless path.end_with?('kept')
+      @calls << [:restore, path]
+      [12, 345]
+    end
+  end
+
+  def test_slot_actions_save_and_restore_sessions
+    engine = Engine.new
+    slots = ->(path, body) { post(engine, path, body) }
+    status, _, body = slots.('/slots/0?action=save', {'filename' => 'kept'})
+    assert_equal 501, status
+    assert_includes JSON.parse(body).dig('error', 'message'), '--slot-save-path'
+    engine.slot_save_path = '/sessions'
+    assert_equal 501, slots.('/slots/0?action=save', {'filename' => 'kept'})[0]
+    cache = SlotCache.new
+    engine.define_singleton_method(:prompt_cache) { cache }
+    status, _, body = slots.('/slots/0?action=save', {'filename' => 'kept'})
+    assert_equal 200, status
+    assert_equal({'id_slot' => 0, 'filename' => 'kept', 'n_saved' => 12, 'n_written' => 345}, JSON.parse(body).reject { |k, _| k == 'timings' })
+    status, _, body = slots.('/slots/0?action=restore', {'filename' => 'kept'})
+    assert_equal [200, 12, 345], [status, *JSON.parse(body).values_at('n_restored', 'n_read')]
+    assert_equal [[:save, '/sessions/kept'], [:restore, '/sessions/kept']], cache.calls
+    assert_equal 400, slots.('/slots/0?action=restore', {'filename' => 'gone'})[0]
+    assert_equal 400, slots.('/slots/0?action=save', {'filename' => '../kept'})[0]
+    assert_equal 400, slots.('/slots/0?action=erase', {'filename' => 'kept'})[0]
+    assert_equal 400, slots.('/slots/1?action=save', {'filename' => 'kept'})[0]
+    assert_equal 405, get(engine, '/slots/0')[0]
+  end
+
   def test_local_client_reads_streamed_and_buffered_replies
     engine = Engine.new(pieces: %w[he llo])
     client = Citri::LocalClient.new(engine)

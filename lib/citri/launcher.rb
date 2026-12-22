@@ -15,6 +15,7 @@ module Citri
       Launcher options:
           -e, --engine NAME        Engine to load, such as Qwen4/RX7900XTX
           -I DIR                   Add DIR to the load path (repeatable), e.g. an engine's lib
+              --slot-save-path DIR Save and restore sessions in DIR (POST /slots/0?action=save|restore)
               --listen [ENDPOINT]  Serve HTTP on PORT or HOST:PORT (default 127.0.0.1:8080)
           -h, --help               Show this help, with the engine's options when -e is given
           -m SPEC                  Short for --model SPEC
@@ -50,6 +51,8 @@ module Citri
         when '-h', '--help' then launcher[:help] = true
         when '--listen' then launcher[:listen] = ENDPOINT.match?(argv.first.to_s) ? argv.shift : true
         when /\A--listen=(.*)\z/ then launcher[:listen] = $1
+        when '--slot-save-path' then launcher[:slot_save_path] = take.call(arg)
+        when /\A--slot-save-path=(.*)\z/ then launcher[:slot_save_path] = $1
         when '-m' then options[:model] = take.call(arg)
         when /\A-m(.+)\z/ then options[:model] = $1
         when /\A--([a-z0-9][a-z0-9-]*)=(.*)\z/m then options[$1.tr('-', '_').to_sym] = $2
@@ -89,7 +92,11 @@ module Citri
       klass = load_engine(launcher[:engine])
       return puts(help(klass)) if launcher[:help]
       host, port = endpoint(launcher[:listen]) if launcher[:listen]
+      if (dir = launcher[:slot_save_path]) && !File.directory?(dir)
+        raise ArgumentError, "--slot-save-path #{dir} is not a directory"
+      end
       engine = klass.new(**options)
+      engine.slot_save_path = File.expand_path(dir) if dir
       if launcher[:listen]
         require_relative 'server'
         Server.run(engine, host: host, port: port)

@@ -313,4 +313,70 @@ class PromptCacheTest < Minitest::Test
       c
     end
   end
+
+  # A target whose K/V files may be named and hold more after the K/V, as a
+  # saved session does; the engines read their K/V from offset 0.
+  class SessionTarget < Target
+    def transfer_kv(n,kv,stored_tokens=nil)
+      return super if kv.is_a?(Array) || !stored_tokens
+      @rows = kv.pread(kv_bytes(n),0).unpack('Q*')
+    end
+  end
+
+  class SessionCache < Cache
+    attr_accessor :fingerprint
+  end
+
+  def test_a_saved_session_restores_in_another_cache
+    Dir.mktmpdir do |dir|
+      each_storage do |storage|
+        ids = (1..20_000).to_a
+        a = SessionCache.new(SessionTarget.new, storage: storage)
+        a.fingerprint = 'model 1'
+        warm(a, 'chat', ids)
+        path = File.join(dir, "chat-#{storage}")
+        tokens, bytes = a.save_session(path)
+        assert_equal ids.size - 1, tokens
+        assert_equal bytes, File.size(path)
+        a.close
+        b = SessionCache.new(SessionTarget.new, storage: storage)
+        b.fingerprint = 'model 1'
+        warm(b, 'other', [7, 8, 9])
+        assert_equal [ids.size - 1, bytes], b.restore_session(path)
+        # The live session continues where it was saved, and its checkpoints
+        # still serve a rewind; the replaced session was parked.
+        assert_equal ids.size - 1, warm(b, 'chat', ids + [5])
+        assert_equal 8192, warm(b, 'chat', ids.first(9000) + [1, 2, 3])
+        assert_equal 2, warm(b, 'other', [7, 8, 9])
+        b
+      end
+    end
+  end
+
+  def test_restoring_a_session_checks_the_engine
+    Dir.mktmpdir do |dir|
+      a = SessionCache.new(SessionTarget.new, storage: :ram)
+      a.fingerprint = 'model 1'
+      warm(a, nil, [1, 2, 3])
+      path = File.join(dir, 's')
+      a.save_session(path)
+      b = SessionCache.new(SessionTarget.new, storage: :ram)
+      b.fingerprint = 'model 2'
+      warm(b, nil, [4, 5])
+      assert_raises(ArgumentError) { b.restore_session(path) }
+      assert_equal [4, 5].first(1), b.instance_variable_get(:@target).tokens
+      File.write(path, 'not a session')
+      b.fingerprint = 'model 1'
+      assert_raises(ArgumentError) { b.restore_session(path) }
+      plain = cache(SessionTarget.new, storage: :ram)
+      warm(plain, nil, [1, 2])
+      assert_raises(ArgumentError) { plain.save_session(path) }
+    end
+  end
+
+  def test_session_metadata_round_trips_as_tagged_json
+    value = [nil, :reset, [1, 2.5, 'bytes'.b], {'k' => [true, false]}, -3]
+    assert_equal value, Citri::SessionFile.decode(JSON.parse(JSON.generate(Citri::SessionFile.encode(value))))
+    assert_raises(ArgumentError) { Citri::SessionFile.encode(Object.new) }
+  end
 end

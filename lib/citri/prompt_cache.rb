@@ -1,5 +1,6 @@
 require 'tmpdir'
 require_relative 'cancelled'
+require_relative 'session_file'
 
 module Citri
   # File-backed checkpoints spill to a file in TMPDIR that is unlinked as soon as
@@ -101,6 +102,51 @@ module Citri
       @parked = []
       @checkpoints = {}
       @capacity = capacity
+    end
+
+    # Writes the live session (its K/V, state and checkpoints) to path, for
+    # restore_session, possibly in another process. Needs a fingerprint
+    # from the engine: what the saved state depends on, such as the model
+    # files and the options that change its layout. Returns the tokens and
+    # bytes written.
+    def save_session(path)
+      raise ArgumentError, 'this engine cannot save sessions' unless respond_to?(:fingerprint)
+      join_pending_snapshot
+      tokens = @target&.tokens
+      raise ArgumentError, 'there is no session to save' if tokens.nil? || tokens.empty?
+      live = states.map(&:snapshot)
+      points = @checkpoints.sort.map { |position, entry| [position, saved_state(entry)] }
+      bytes = SessionFile.write(path, fingerprint: fingerprint, key: @key, tokens: tokens, live: live, checkpoints: points,
+                                kv: ->(io) { @target.transfer_kv(tokens.size, io) })
+      [tokens.size, bytes]
+    end
+
+    # Makes the session saved at path the live one, parking the live
+    # session first as a switch between conversations does. Returns the
+    # tokens and bytes read.
+    def restore_session(path)
+      raise ArgumentError, 'this engine cannot save sessions' unless respond_to?(:fingerprint)
+      join_pending_snapshot
+      raise ArgumentError, 'the engine has no device state yet' unless @target
+      File.open(path, 'rb') do |io|
+        saved = SessionFile.read(io)
+        raise ArgumentError, 'the session was saved for another model or setup' unless saved['fingerprint'] == fingerprint
+        tokens = saved.fetch('tokens')
+        raise ArgumentError, "the session's #{tokens.size} tokens exceed the context" if tokens.size > @capacity
+        raise ArgumentError, 'the session K/V does not match this model' unless saved['kv_bytes'] == @target.kv_bytes(tokens.size)
+        park
+        self.checkpoints = {}
+        @target.transfer_kv(tokens.size, io, tokens.size)
+        @target.tokens.replace(tokens)
+        restore(tokens.size, [nil, saved['live']])
+        # The table as it was saved, which thinning already shaped; the oldest
+        # go first if this cache's budget is smaller.
+        points = saved['checkpoints']
+        points.shift until points.empty? || points.size*state_bytes <= @budget
+        @checkpoints = points.to_h { |position, snapshots| [position, stored_checkpoint(snapshots)] }
+        @key = saved['key']
+        [tokens.size, io.size]
+      end
     end
 
     def close
@@ -214,6 +260,15 @@ module Citri
         return [nil, DeferredSnapshot.new(thread)]
       end
       snapshots = states.map(&:snapshot)
+      return [nil, snapshots] unless @file_backed
+      parts = snapshots.flat_map(&:first)
+      @spill ||= SpillFile.new(state_bytes)
+      [[@spill.store(parts), parts.map(&:bytesize)], snapshots.map { |part, meta| [part.size, meta] }]
+    end
+
+    # A checkpoint table entry for snapshots ([parts, meta] each), in RAM or
+    # in the spill file, as snapshot stores them.
+    def stored_checkpoint(snapshots)
       return [nil, snapshots] unless @file_backed
       parts = snapshots.flat_map(&:first)
       @spill ||= SpillFile.new(state_bytes)

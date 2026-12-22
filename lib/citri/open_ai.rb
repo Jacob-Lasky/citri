@@ -1,4 +1,5 @@
 require 'json'
+require 'uri'
 require 'securerandom'
 require_relative 'cancelled'
 
@@ -147,6 +148,21 @@ module Citri
       self
     end
 
+    # The directory of saved sessions (--slot-save-path), or nil.
+    attr_accessor :slot_save_path
+
+    # Whether a session file name is one llama-server would accept: no
+    # directories, control or reserved characters, or names the file system
+    # would change.
+    def self.valid_filename?(name)
+      return false unless name.is_a?(String) && !name.empty? && name.bytesize <= 255
+      name = name.dup.force_encoding(Encoding::UTF_8)
+      return false unless name.valid_encoding?
+      forbidden = '/\\:*?"<>|'.codepoints + [0xFF0E, 0x2215, 0x2216, 0xFFFD, 0xFEFF]
+      return false if name.each_codepoint.any? { |c| c <= 0x1F || c.between?(0x7F, 0x9F) || forbidden.include?(c) }
+      !(name.start_with?(' ') || name.end_with?(' ', '.') || name.include?('..'))
+    end
+
     def call(env)
       @openai_created ||= Time.now.to_i
       route = env['PATH_INFO'].to_s
@@ -157,6 +173,7 @@ module Citri
                when '/props' then {role: 'model', model_alias: model_id, total_slots: 1}.merge(properties)
                when '/tools' then []
                when '/slots' then [{id: 0, is_processing: SLOT.locked?, n_ctx: context_size}]
+               when %r{\A/slots/([^/]+)\z} then return slot_action($1, env, method)
                when '/v1/models' then {object: 'list', data: [model]}
                when "/v1/models/#{model_id}" then model
                when '/v1/chat/completions', '/v1/completions'
@@ -181,6 +198,35 @@ module Citri
     end
 
     private
+
+    # llama-server's slot actions: save writes the live session to a file of
+    # the session directory, and restore makes a saved one the live session.
+    def slot_action(id, env, method)
+      return openai_error(405, 'Use POST') unless method == 'POST'
+      unless slot_save_path
+        return openai_error(501, 'This server does not support slots action. Start it with `--slot-save-path`')
+      end
+      cache = prompt_cache if respond_to?(:prompt_cache)
+      return openai_error(501, 'This engine cannot save sessions') unless cache.respond_to?(:fingerprint)
+      return openai_error(400, 'Invalid slot ID') unless id == '0'
+      action = URI.decode_www_form(env['QUERY_STRING'].to_s).to_h['action']
+      return openai_error(400, 'Invalid action') unless %w[save restore].include?(action)
+      data = JSON.parse(env['rack.input'].read.to_s)
+      filename = data.is_a?(Hash) && data['filename']
+      return openai_error(400, 'Invalid filename') unless OpenAI.valid_filename?(filename)
+      path = File.join(slot_save_path, filename)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
+      tokens, bytes = SLOT.synchronize { action == 'save' ? cache.save_session(path) : cache.restore_session(path) }
+      ms = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - started
+      result = if action == 'save'
+                 {id_slot: 0, filename: filename, n_saved: tokens, n_written: bytes, timings: {save_ms: ms}}
+               else
+                 {id_slot: 0, filename: filename, n_restored: tokens, n_read: bytes, timings: {restore_ms: ms}}
+               end
+      [200, {'content-type' => 'application/json'}, [JSON.generate(result)]]
+    rescue ArgumentError, SystemCallError => e
+      openai_error(400, "Unable to #{action} slot: #{e.message}")
+    end
 
     def openai_error(status, message, code = nil)
       [status, {'content-type' => 'application/json'},
