@@ -39,6 +39,7 @@ module Citri
         @prompt_n, @cache_n = fresh, cached
         @predicted_n = 0
         @start = clock
+        @excluded_prompt = @excluded_decode = 0.0
         @processed = cached
         report_progress
       end
@@ -54,9 +55,24 @@ module Citri
         report_progress
       end
 
+      # Runs the block, whose time counts as neither prefill nor decode: an
+      # engine's work that is neither, such as moving weights in and out
+      # of GPU memory.
+      def excluded
+        started = clock
+        yield
+      ensure
+        elapsed = clock - started
+        if @decode_start
+          @excluded_decode += elapsed
+        else
+          @excluded_prompt += elapsed
+        end
+      end
+
       private def report_progress
         @on_progress&.call(total: @cache_n + @prompt_n, cache: @cache_n, processed: @processed,
-                           time_ms: (clock - @start).round)
+                           time_ms: (clock - @start - @excluded_prompt).round)
       end
 
       def record_token
@@ -65,9 +81,9 @@ module Citri
       end
 
       def to_h
-        prompt_ms = @prompt_n.positive? ? @decode_start - @start : 0.0
+        prompt_ms = @prompt_n.positive? ? @decode_start - @start - @excluded_prompt : 0.0
         steps = [@predicted_n - 1, 0].max
-        decode_ms = steps.positive? ? @last_token - @decode_start : 0.0
+        decode_ms = steps.positive? ? @last_token - @decode_start - @excluded_decode : 0.0
         {cache_n: @cache_n, prompt_n: @prompt_n, prompt_ms: prompt_ms,
          prompt_per_token_ms: @prompt_n.positive? ? prompt_ms / @prompt_n : 0.0,
          prompt_per_second: prompt_ms.positive? ? 1000 * @prompt_n / prompt_ms : 0.0,

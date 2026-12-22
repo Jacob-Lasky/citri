@@ -70,7 +70,9 @@ module Citri
   # decode(ids, boundary, limit, sampling, seed, timings) steps the last
   # prompt token and yields each output token. release_device frees what
   # bind made, prepare_sampling adapts a request's sampling to its prompt,
-  # and begin_prompt runs before the first prefill.
+  # and begin_prompt runs before the first prefill. Work that is neither
+  # prefill nor decode (moving weights in or out of GPU memory) runs in
+  # timings.excluded { ... } when timings is given.
   #
   # The target provides position, tokens, kv_bytes(n), transfer_kv(n, kv,
   # stored_tokens = nil), state_bytes, snapshot and rewind(position, state);

@@ -66,6 +66,32 @@ class OpenAITest < Minitest::Test
 
   def quiet = capture_io { return yield }
 
+  # Timings on a clock that advances only when told to.
+  class ManualTimings < Citri::OpenAI::Timings
+    attr_accessor :now
+    private def clock = @now
+  end
+
+  def test_excluded_time_counts_as_neither_prefill_nor_decode
+    t = ManualTimings.new
+    t.now = 0.0
+    t.start_prompt(10, 0)
+    t.now = 100.0
+    t.excluded { t.now = 150.0 }
+    t.advance_prompt(10)
+    t.now = 200.0
+    t.excluded { t.now = 230.0 }
+    t.finish_prompt
+    t.record_token
+    t.now = 300.0
+    t.excluded { t.now = 340.0 }
+    t.now = 400.0
+    t.record_token
+    h = t.to_h
+    assert_equal 150.0, h[:prompt_ms]
+    assert_equal 130.0, h[:predicted_ms]
+  end
+
   def test_models_props_and_errors
     engine = Engine.new
     status, _, body = get(engine, '/v1/models')
