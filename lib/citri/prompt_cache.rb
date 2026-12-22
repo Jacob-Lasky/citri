@@ -77,6 +77,13 @@ module Citri
   # a drafter provides state_bytes, snapshot and rewind(state). A snapshot
   # is [parts, meta]: byte strings the cache may store in a file, and
   # whatever the engine needs to restore them. A nil state resets.
+  #
+  # Optionally, both provide begin_snapshot, which copies the state to host
+  # staging and returns a callable that builds the same [parts, meta] from
+  # it. With RAM storage the cache runs that callable on a thread while the
+  # engine prefills the next segment or decodes, so neither may write that
+  # staging; the cache joins the thread before the next snapshot, restore,
+  # park, resume or release.
   class PromptCache
     Cancelled = Citri::Cancelled
     SPACING = Integer(ENV.fetch('CITRI_CACHE_SPACING','8192'))
@@ -100,6 +107,9 @@ module Citri
     end
 
     def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
+      # Restoring, parking and resuming reuse the state staging that a
+      # deferred snapshot may still be reading.
+      join_pending_snapshot
       sampling = prepare_sampling(sampling, ids)
       bind(sampling,ids.size-1)
       boundary = ids.size - 1
@@ -285,6 +295,7 @@ module Citri
     end
 
     def park(max_entries = @session_limit-1)
+      join_pending_snapshot
       tokens = @target.tokens
       return if tokens.empty? || max_entries.zero?
       bytes = @target.kv_bytes(tokens.size) + state_bytes + tokens.size*8
