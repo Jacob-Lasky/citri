@@ -194,6 +194,50 @@ class OpenAITest < Minitest::Test
     end
   end
 
+  def test_loopback_listener_checks_host_before_serving_ui_or_api
+    Dir.mktmpdir do |ui|
+      File.write(File.join(ui, 'index.html'), 'hello')
+      engine = Engine.new
+      app = Citri::Server.app(engine, ui, host: '127.0.0.1')
+      %w[127.0.0.1:8080 127.0.0.2 localhost LOCALHOST.:8000 [::1] [::1]:1234].each do |host|
+        assert_equal 200, app.call(Rack::MockRequest.env_for('/health', 'HTTP_HOST' => host))[0], host
+      end
+      hosts = [nil, '', 'example.org', 'localhost.example.org', '127.0.0.1,localhost', '127.0.0.999',
+               'localhost:65536', 'localhost:', 'user@localhost', '::1', '[::2]', '[127.0.0.1]']
+      _, log = capture_io do
+        hosts.each do |host|
+          %w[/ /health /v1/chat/completions].each do |path|
+            env = Rack::MockRequest.env_for(path, 'HTTP_X_FORWARDED_HOST' => 'localhost')
+            env.delete('HTTP_HOST')
+            env['HTTP_HOST'] = host if host
+            status, _, body = app.call(env)
+            assert_equal 400, status, "#{path} Host: #{host.inspect}"
+            assert_includes body.join, 'answers only requests sent to "http://localhost"'
+          end
+        end
+      end
+      assert_equal hosts.size * 3, log.scan(/^citri: .* refused: /).size
+      assert_includes log, 'citri: A request without Host refused'
+      assert_empty engine.requests
+    end
+  end
+
+  def test_listener_address_controls_host_check
+    Dir.mktmpdir do |ui|
+      %w[localhost ::1 127.0.0.2].each do |host|
+        app = Citri::Server.app(Engine.new, ui, host: host)
+        _, log = capture_io do
+          assert_equal 400, app.call(Rack::MockRequest.env_for('/health', 'HTTP_HOST' => 'example.org'))[0]
+        end
+        assert_includes log, 'citri: Host "example.org" refused'
+      end
+      %w[0.0.0.0 ::].each do |host|
+        app = Citri::Server.app(Engine.new, ui, host: host)
+        assert_equal 200, app.call(Rack::MockRequest.env_for('/health', 'HTTP_HOST' => 'example.org'))[0]
+      end
+    end
+  end
+
   def test_local_client_reads_streamed_and_buffered_replies
     engine = Engine.new(pieces: %w[he llo])
     client = Citri::LocalClient.new(engine)
