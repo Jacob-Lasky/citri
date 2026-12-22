@@ -86,7 +86,7 @@ module Citri
   # park, resume or release.
   class PromptCache
     Cancelled = Citri::Cancelled
-    SPACING = Integer(ENV.fetch('CITRI_CACHE_SPACING','8192'))
+    SPACING = 8192
     Parked = Struct.new(:key, :tokens, :kv, :state, :checkpoints, :bytes)
     attr_reader :cached_tokens
 
@@ -193,7 +193,7 @@ module Citri
     # staging, and saved_state resolves the deferred value on use.
     def snapshot(defer: false)
       join_pending_snapshot
-      if defer && !@file_backed && ENV['CITRI_CACHE_DEFER_SNAPSHOT'] != '0' &&
+      if defer && !@file_backed &&
          states.all? { |s| s.respond_to?(:begin_snapshot) }
         finishers = states.map(&:begin_snapshot)
         thread = Thread.new { finishers.map(&:call) }
@@ -259,7 +259,6 @@ module Citri
     end
 
     def resume(entry,position)
-      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       # A partial resume (a shorter or divergent branch sharing a prefix)
       # must not destroy the parked tail: keep the original entry parked so
       # returning to the full history still hits the cache instead of
@@ -272,8 +271,6 @@ module Citri
       self.checkpoints = {}
       @checkpoints = entry.checkpoints.select { |n,_| n <= position }
       @checkpoints.each_value { |slot,_| @spill.retain(slot.first) } if @file_backed
-      warn format('citri cache-resume: restored %d/%d tokens, %.0f MiB parked, %.2fs', position, entry.tokens.size,
-                  entry.bytes/1048576.0, Process.clock_gettime(Process::CLOCK_MONOTONIC)-started)
       @parked << entry if fork
       fork_kept = fork
     ensure
@@ -330,9 +327,6 @@ module Citri
         raise
       end
       @parked << Parked.new(@key,tokens.dup,kv,state,points,bytes)
-      warn format('citri cache-park: %d tokens, %.0f MiB (kv %.0f MiB, state %.0f MiB, %d checkpoints), %d parked',
-                  tokens.size, bytes/1048576.0, @target.kv_bytes(tokens.size)/1048576.0,
-                  state_bytes/1048576.0, points.size, @parked.size)
     end
 
     # The gap between neighboring checkpoints may grow with their distance from
@@ -368,8 +362,7 @@ module Citri
     def checkpoint(position)
       survivors = PromptCache.thin_checkpoints(@checkpoints.keys,position)
       kept = @checkpoints.select { |n,_| survivors.include?(n) }
-      if @checkpoint_boundary && ENV['CITRI_CACHE_SNAPSHOT_ALL'] != '1' &&
-         !checkpoint_plan[position]
+      if @checkpoint_boundary && !checkpoint_plan[position]
         self.checkpoints = kept
         return
       end
