@@ -62,11 +62,15 @@ module Citri
   # An engine subclasses it. bind(sampling, prompt_tokens) builds the graphs
   # for a request and sets @target, and @drafter if there is one; it can
   # call park(@session_limit) and release_graph first. prefill_segment(ids,
-  # pos, stop, timings) prefills ids[pos...stop], and decode(ids, boundary,
-  # limit, sampling, seed, timings) steps the last prompt token and yields
-  # each output token. release_device frees what bind made, prepare_sampling
-  # adapts a request's sampling to its prompt, and begin_prompt runs before
-  # the first prefill.
+  # pos, stop, timings) prefills ids[pos...stop]; the prompt's last segment
+  # ends at ids.size-1, and an engine may leave a drafter's features out of
+  # the others, since only that segment's drafter state has to be current
+  # (a restored intermediate checkpoint then proposes less until the
+  # drafter's window refills, but the target still verifies every token).
+  # decode(ids, boundary, limit, sampling, seed, timings) steps the last
+  # prompt token and yields each output token. release_device frees what
+  # bind made, prepare_sampling adapts a request's sampling to its prompt,
+  # and begin_prompt runs before the first prefill.
   #
   # The target provides position, tokens, kv_bytes(n), transfer_kv(n, kv,
   # stored_tokens = nil), state_bytes, snapshot and rewind(position, state);
@@ -117,23 +121,10 @@ module Citri
       @checkpoint_boundary = boundary
       @checkpoint_start = @target.position
       @checkpoint_plan = nil
-      plan = checkpoint_plan
-      snapshot_all = ENV['CITRI_CACHE_SNAPSHOT_ALL'] == '1' || ENV['CITRI_CACHE_INJECT_ALL'] == '1'
       while @target.position < boundary
         pos = @target.position
         stop = [boundary, (pos / SPACING + 1) * SPACING].min
-        # A segment whose checkpoint thinning would drop needs no drafter
-        # injection either: the next planned segment refills the drafter's
-        # whole window (spacing >= window), or planned segments run
-        # contiguously into the boundary covering it.
-        # Only the boundary segment injects drafter rows: injecting at every
-        # planned checkpoint cost ~550 ms per 21k prompt (128 synchronous
-        # 16-row runs per segment), while the boundary segment alone refills
-        # the drafter window. Intermediate checkpoints still snapshot the
-        # target rings at spacing granularity; their drafter state may be
-        # stale, which only lowers proposal acceptance after a branch
-        # restore, never output correctness (the target verifies).
-        prefill_segment(ids, pos, stop, timings, checkpoint: snapshot_all || (plan[stop] && stop == boundary))
+        prefill_segment(ids, pos, stop, timings)
         checkpoint(stop)
       end
       if limit.zero?
