@@ -62,17 +62,29 @@ module Citri
   # An engine subclasses it. bind(sampling, prompt_tokens) builds the graphs
   # for a request and sets @target, and @drafter if there is one; it can
   # call park(@session_limit) and release_graph first. prefill_segment(ids,
-  # pos, stop, timings) prefills ids[pos...stop], and decode(ids, boundary,
-  # limit, sampling, seed, timings) steps the last prompt token and yields
-  # each output token. release_device frees what bind made, prepare_sampling
-  # adapts a request's sampling to its prompt, and begin_prompt runs before
-  # the first prefill.
+  # pos, stop, timings) prefills ids[pos...stop]; the prompt's last segment
+  # ends at ids.size-1, and an engine may leave a drafter's features out of
+  # the others, since only that segment's drafter state has to be current
+  # (a restored intermediate checkpoint then proposes less until the
+  # drafter's window refills, but the target still verifies every token).
+  # decode(ids, boundary, limit, sampling, seed, timings) steps the last
+  # prompt token and yields each output token. release_device frees what
+  # bind made, prepare_sampling adapts a request's sampling to its prompt,
+  # and begin_prompt runs before the first prefill.
   #
   # The target provides position, tokens, kv_bytes(n), transfer_kv(n, kv,
   # stored_tokens = nil), state_bytes, snapshot and rewind(position, state);
   # a drafter provides state_bytes, snapshot and rewind(state). A snapshot
   # is [parts, meta]: byte strings the cache may store in a file, and
   # whatever the engine needs to restore them. A nil state resets.
+  #
+  # Optionally, both provide begin_snapshot, which copies the state to host
+  # staging and returns a callable that builds the same [parts, meta] from
+  # it. When both have it and storage is in RAM, the checkpoints taken while
+  # prefilling use it: the cache runs the callable on a thread while the
+  # engine prefills the next segment or decodes, so neither may write that
+  # staging, and joins the thread before the next snapshot, restore, park,
+  # resume or release. Otherwise, and for parking, the cache calls snapshot.
   class PromptCache
     Cancelled = Citri::Cancelled
     SPACING = 8192
@@ -96,6 +108,9 @@ module Citri
     end
 
     def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
+      # Restoring, parking and resuming reuse the state staging that a
+      # deferred snapshot may still be reading.
+      join_pending_snapshot
       sampling = prepare_sampling(sampling, ids)
       bind(sampling,ids.size-1)
       boundary = ids.size - 1
@@ -110,6 +125,13 @@ module Citri
       fresh = ids.size - @cached_tokens - (limit.zero? ? 1 : 0)
       timings&.start_prompt(fresh, @cached_tokens)
       begin_prompt
+      # Plan which checkpoint positions survive thinning at the boundary, so
+      # snapshot() (a ~140 MiB state copy) only runs for those. The final
+      # checkpoint table is exactly the one thinning would have left; only a
+      # request cancelled mid-prefill sees a sparser table than before.
+      @checkpoint_boundary = boundary
+      @checkpoint_start = @target.position
+      @checkpoint_plan = nil
       while @target.position < boundary
         pos = @target.position
         stop = [boundary, (pos / SPACING + 1) * SPACING].min
@@ -136,9 +158,21 @@ module Citri
     def release_device; end
 
     def release_graph
+      join_pending_snapshot
       release_device
       @configuration = @target = @drafter = nil
       self.checkpoints = {}
+    end
+
+    # A checkpoint snapshot whose host copy is still running on a thread.
+    class DeferredSnapshot
+      def initialize(thread) = @thread = thread
+      def value = @value ||= @thread.value
+    end
+
+    def join_pending_snapshot
+      @pending_snapshot&.join
+      @pending_snapshot = nil
     end
 
     # Replacing the table returns slots that no checkpoint uses any more.
@@ -153,8 +187,21 @@ module Citri
     def states = [@target, @drafter].compact
 
     # The snapshots of the target and the drafter. In a file they share one
-    # slot; the metadata and the range lengths stay in memory.
-    def snapshot
+    # slot; the metadata and the range lengths stay in memory. With defer:,
+    # RAM storage and begin_snapshot on both, the copies to staging run now
+    # and a thread builds the snapshots while the GPU continues (see the
+    # class comment for when it is joined); saved_state resolves the
+    # deferred value on use.
+    def snapshot(defer: false)
+      join_pending_snapshot
+      if defer && !@file_backed &&
+         states.all? { |s| s.respond_to?(:begin_snapshot) }
+        finishers = states.map(&:begin_snapshot)
+        thread = Thread.new { finishers.map(&:call) }
+        thread.report_on_exception = false
+        @pending_snapshot = thread
+        return [nil, DeferredSnapshot.new(thread)]
+      end
       snapshots = states.map(&:snapshot)
       return [nil, snapshots] unless @file_backed
       parts = snapshots.flat_map(&:first)
@@ -166,6 +213,7 @@ module Citri
     def saved_state(entry)
       return [] unless entry
       slot, snapshots = entry
+      snapshots = snapshots.value if snapshots.is_a?(DeferredSnapshot)
       return snapshots unless slot
       parts = @spill.load(*slot)
       snapshots.map { |count, meta| [parts.shift(count), meta] }
@@ -212,6 +260,11 @@ module Citri
     end
 
     def resume(entry,position)
+      # A partial resume (a shorter or divergent branch sharing a prefix)
+      # must not destroy the parked tail: keep the original entry parked so
+      # returning to the full history still hits the cache instead of
+      # re-prefilling tens of thousands of tokens.
+      fork = position < entry.tokens.size
       park unless entry.key && entry.key == @key
       @target.transfer_kv(position,entry.kv,entry.tokens.size)
       @target.tokens.replace(entry.tokens.first(position))
@@ -219,8 +272,10 @@ module Citri
       self.checkpoints = {}
       @checkpoints = entry.checkpoints.select { |n,_| n <= position }
       @checkpoints.each_value { |slot,_| @spill.retain(slot.first) } if @file_backed
+      @parked << entry if fork
+      fork_kept = fork
     ensure
-      discard(entry)
+      discard(entry) unless fork_kept
     end
 
     def state_bytes = states.sum(&:state_bytes)
@@ -238,13 +293,18 @@ module Citri
     end
 
     def park(max_entries = @session_limit-1)
+      join_pending_snapshot
       tokens = @target.tokens
       return if tokens.empty? || max_entries.zero?
       bytes = @target.kv_bytes(tokens.size) + state_bytes + tokens.size*8
       return if bytes > @budget
       if @key && (old = @parked.find { |entry| entry.key == @key })
-        @parked.delete(old)
-        discard(old)
+        # Replace the parked entry only when the live sequence extends it.
+        # A shorter divergent branch keeps the longer parked fork alive.
+        if tokens.size >= old.tokens.size && tokens.first(old.tokens.size) == old.tokens
+          @parked.delete(old)
+          discard(old)
+        end
       end
       points = @checkpoints.dup
       # A prefill-only request already saved the live end of the sequence.
@@ -285,9 +345,28 @@ module Citri
       kept.drop(1)
     end
 
+    # Positions whose snapshot thinning at @checkpoint_boundary would keep,
+    # simulating the same thinning over every remaining segment stop.
+    def checkpoint_plan
+      return @checkpoint_plan if @checkpoint_plan
+      kept = @checkpoints.keys
+      pos = @checkpoint_start
+      while pos < @checkpoint_boundary
+        stop = [@checkpoint_boundary, (pos / SPACING + 1) * SPACING].min
+        survivors = PromptCache.thin_checkpoints(kept, stop)
+        kept = kept.select { |n| survivors.include?(n) } + [stop]
+        pos = stop
+      end
+      @checkpoint_plan = kept.to_h { |n| [n, true] }
+    end
+
     def checkpoint(position)
       survivors = PromptCache.thin_checkpoints(@checkpoints.keys,position)
       kept = @checkpoints.select { |n,_| survivors.include?(n) }
+      if @checkpoint_boundary && !checkpoint_plan[position]
+        self.checkpoints = kept
+        return
+      end
       bytes = state_bytes
       if bytes > @budget
         self.checkpoints = kept
@@ -296,7 +375,7 @@ module Citri
       kept.shift while !kept.empty? && (kept.size+1)*bytes + parked_bytes > @budget
       self.checkpoints = kept
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
-      @checkpoints[position] = snapshot
+      @checkpoints[position] = snapshot(defer: true)
     end
   end
 end
