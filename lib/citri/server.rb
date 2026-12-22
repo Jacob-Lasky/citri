@@ -31,13 +31,22 @@ module Citri
       (!port || port.to_i.between?(1, 65535)) && loopback?(name || ipv6)
     end
 
+    # Why a request to a loopback listener was refused, for the client and the log.
+    def self.refused_host(value)
+      request = value ? "Host #{value.to_s[0, 200].inspect}" : 'A request without Host'
+      "#{request} refused: this server answers only requests sent to \"http://localhost\" or loopback addresses, " \
+        'e.g., "http://127.0.0.1"'
+    end
+
     # Requests under the API prefixes go to the engine; the rest are UI files.
     def self.app(engine, ui = ui_dir, host: nil)
       files = Rack::Files.new(ui)
       local = host && loopback?(host)
       lambda do |env|
         if local && !local_authority?(env['HTTP_HOST'])
-          next [400, {'content-type' => 'text/plain'}, ["Invalid Host\n"]]
+          message = refused_host(env['HTTP_HOST'])
+          warn "citri: #{message}"
+          next [400, {'content-type' => 'text/plain'}, ["#{message}\n"]]
         end
         path = env['PATH_INFO'].to_s
         next engine.call(env) if OpenAI::ROUTES.any? { |prefix| path == prefix || path.start_with?("#{prefix}/") }

@@ -176,15 +176,22 @@ class OpenAITest < Minitest::Test
       %w[127.0.0.1:8080 127.0.0.2 localhost LOCALHOST.:8000 [::1] [::1]:1234].each do |host|
         assert_equal 200, app.call(Rack::MockRequest.env_for('/health', 'HTTP_HOST' => host))[0], host
       end
-      [nil, '', 'example.org', 'localhost.example.org', '127.0.0.1,localhost', '127.0.0.999',
-       'localhost:65536', 'localhost:', 'user@localhost', '::1', '[::2]', '[127.0.0.1]'].each do |host|
-        %w[/ /health /v1/chat/completions].each do |path|
-          env = Rack::MockRequest.env_for(path, 'HTTP_X_FORWARDED_HOST' => 'localhost')
-          env.delete('HTTP_HOST')
-          env['HTTP_HOST'] = host if host
-          assert_equal 400, app.call(env)[0], "#{path} Host: #{host.inspect}"
+      hosts = [nil, '', 'example.org', 'localhost.example.org', '127.0.0.1,localhost', '127.0.0.999',
+               'localhost:65536', 'localhost:', 'user@localhost', '::1', '[::2]', '[127.0.0.1]']
+      _, log = capture_io do
+        hosts.each do |host|
+          %w[/ /health /v1/chat/completions].each do |path|
+            env = Rack::MockRequest.env_for(path, 'HTTP_X_FORWARDED_HOST' => 'localhost')
+            env.delete('HTTP_HOST')
+            env['HTTP_HOST'] = host if host
+            status, _, body = app.call(env)
+            assert_equal 400, status, "#{path} Host: #{host.inspect}"
+            assert_includes body.join, 'answers only requests sent to "http://localhost"'
+          end
         end
       end
+      assert_equal hosts.size * 3, log.scan(/^citri: .* refused: /).size
+      assert_includes log, 'citri: A request without Host refused'
       assert_empty engine.requests
     end
   end
@@ -193,7 +200,10 @@ class OpenAITest < Minitest::Test
     Dir.mktmpdir do |ui|
       %w[localhost ::1 127.0.0.2].each do |host|
         app = Citri::Server.app(Engine.new, ui, host: host)
-        assert_equal 400, app.call(Rack::MockRequest.env_for('/health', 'HTTP_HOST' => 'example.org'))[0]
+        _, log = capture_io do
+          assert_equal 400, app.call(Rack::MockRequest.env_for('/health', 'HTTP_HOST' => 'example.org'))[0]
+        end
+        assert_includes log, 'citri: Host "example.org" refused'
       end
       %w[0.0.0.0 ::].each do |host|
         app = Citri::Server.app(Engine.new, ui, host: host)
