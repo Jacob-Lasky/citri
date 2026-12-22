@@ -80,10 +80,11 @@ module Citri
   #
   # Optionally, both provide begin_snapshot, which copies the state to host
   # staging and returns a callable that builds the same [parts, meta] from
-  # it. With RAM storage the cache runs that callable on a thread while the
+  # it. When both have it and storage is in RAM, the checkpoints taken while
+  # prefilling use it: the cache runs the callable on a thread while the
   # engine prefills the next segment or decodes, so neither may write that
-  # staging; the cache joins the thread before the next snapshot, restore,
-  # park, resume or release.
+  # staging, and joins the thread before the next snapshot, restore, park,
+  # resume or release. Otherwise, and for parking, the cache calls snapshot.
   class PromptCache
     Cancelled = Citri::Cancelled
     SPACING = 8192
@@ -186,11 +187,11 @@ module Citri
     def states = [@target, @drafter].compact
 
     # The snapshots of the target and the drafter. In a file they share one
-    # slot; the metadata and the range lengths stay in memory. With defer:
-    # (RAM storage only), the device-to-staging copies run now and a thread
-    # copies staging into Ruby strings while the next segment computes on
-    # the GPU; the next snapshot joins that thread before it overwrites
-    # staging, and saved_state resolves the deferred value on use.
+    # slot; the metadata and the range lengths stay in memory. With defer:,
+    # RAM storage and begin_snapshot on both, the copies to staging run now
+    # and a thread builds the snapshots while the GPU continues (see the
+    # class comment for when it is joined); saved_state resolves the
+    # deferred value on use.
     def snapshot(defer: false)
       join_pending_snapshot
       if defer && !@file_backed &&
