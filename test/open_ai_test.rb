@@ -238,6 +238,58 @@ class OpenAITest < Minitest::Test
     end
   end
 
+  def test_observers_see_each_completion
+    engine = Engine.new(pieces: %w[he llo])
+    events = []
+    engine.observe { |event, fields| events << [event, fields] }
+    engine.observe { |*| raise 'broken observer' }
+    _, log = capture_io do
+      status, _, body = post(engine, '/v1/chat/completions', {'messages' => [{'role' => 'user', 'content' => 'abc'}]})
+      assert_equal 200, status
+      assert_equal 'hello', JSON.parse(body).dig('choices', 0, 'message', 'content')
+    end
+    assert_includes log, 'citri: an observer failed on start: RuntimeError: broken observer'
+    kinds = events.map(&:first)
+    assert_equal :start, kinds.first
+    assert_equal :finish, kinds.last
+    id = events.first.last[:id]
+    assert events.all? { |_, fields| fields[:id] == id }
+    assert_equal({id: id, prompt_tokens: 3, limit: 13}, events.first.last)
+    assert_equal [{id: id, field: :content}] * 2, events.select { |_, f| f.key?(:field) }.map(&:last)
+    finish = events.last.last
+    assert_equal ['stop', nil], finish.values_at(:finish, :error)
+    assert_equal 2, finish.dig(:usage, :completion_tokens)
+    assert_equal 2, finish.dig(:timings, :predicted_n)
+    refute finish[:timings].key?(:draft_n)
+  end
+
+  def test_observers_see_streamed_progress_and_failures
+    engine = Engine.new(pieces: %w[a b])
+    events = []
+    engine.observe { |event, fields| events << [event, fields] }
+    quiet do
+      post(engine, '/v1/completions', {'prompt' => 'abcd', 'stream' => true, 'return_progress' => true})
+    end
+    progress = events.select { |event, f| event == :progress && f.key?(:processed) }.map(&:last)
+    assert_equal [0, 4, 4], progress.map { |f| f[:processed] }
+    assert_equal 'stop', events.last.last[:finish]
+    events.clear
+    engine.failure = RuntimeError.new('device lost')
+    quiet { post(engine, '/v1/completions', {'prompt' => 'abcd'}) }
+    finish = events.last.last
+    assert_equal ['error', nil, 'RuntimeError'], finish.values_at(:finish, :usage, :error)
+  end
+
+  def test_timings_report_drafts_as_llama_server
+    timings = Citri::OpenAI::Timings.new
+    timings.start_prompt(1, 0)
+    timings.finish_prompt
+    timings.record_token
+    timings.record_drafts(7, 4)
+    timings.record_drafts(7, 3)
+    assert_equal [14, 7], timings.to_h.values_at(:draft_n, :draft_n_accepted)
+  end
+
   def test_local_client_reads_streamed_and_buffered_replies
     engine = Engine.new(pieces: %w[he llo])
     client = Citri::LocalClient.new(engine)

@@ -80,6 +80,13 @@ module Citri
         @last_token = clock
       end
 
+      # Speculative decoding: tokens drafted and accepted, as llama-server
+      # reports them (draft_n, draft_n_accepted) when it drafts.
+      def record_drafts(drafted, accepted)
+        @draft_n = (@draft_n || 0) + drafted
+        @draft_n_accepted = (@draft_n_accepted || 0) + accepted
+      end
+
       def to_h
         prompt_ms = @prompt_n.positive? ? @decode_start - @start - @excluded_prompt : 0.0
         steps = [@predicted_n - 1, 0].max
@@ -90,6 +97,7 @@ module Citri
          predicted_n: @predicted_n, predicted_ms: decode_ms,
          predicted_per_token_ms: steps.positive? ? decode_ms / steps : 0.0,
          predicted_per_second: decode_ms.positive? ? 1000 * steps / decode_ms : 0.0}
+          .merge(@draft_n&.positive? ? {draft_n: @draft_n, draft_n_accepted: @draft_n_accepted} : {})
       end
 
       private def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
@@ -122,6 +130,21 @@ module Citri
         @pending << @decoder.finish.encode('UTF-8')
         @emit.call(@pending) unless @pending.empty?
       end
+    end
+
+    # Calls observer.call(event, fields) for each completion, on the request's
+    # thread while it holds SLOT, so observers must be quick. They only
+    # observe: the return value is ignored, and an observer that raises is
+    # logged and skipped. Events, with the request's id in fields:
+    #   :start    prompt_tokens:, limit:
+    #   :progress processed:, total: while the prompt fills; field: (:content,
+    #             :reasoning_content or :tool_calls) for each piece of output
+    #   :finish   finish: (the finish reason, 'error' or 'disconnect'), usage:
+    #             (nil unless it finished), timings: (Timings#to_h, nil if it
+    #             failed before the prompt), error: (the exception's class name)
+    def observe(&observer)
+      (@observers ||= []) << observer
+      self
     end
 
     def call(env)
@@ -211,22 +234,56 @@ module Citri
       base = {id: "#{chat ? 'chatcmpl' : 'cmpl'}-#{SecureRandom.hex(12)}", model: model_id, created: Time.now.to_i,
               object: chat ? (stream ? 'chat.completion.chunk' : 'chat.completion') : 'text_completion'}
       timings = Timings.new
+      id = base[:id]
       generate = proc do |&emit|
         SLOT.synchronize do
-          reason, cached = complete(prepared, request, limit, timings, &emit)
-          stats = timings.to_h
-          warn format("citri %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
-                      base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
-                      stats[:predicted_n], stats[:predicted_per_second])
-          usage = {prompt_tokens: prompt_tokens, prompt_tokens_details: {cached_tokens: cached},
-                   completion_tokens: timings.predicted_n, total_tokens: prompt_tokens + timings.predicted_n}
-          [reason, usage, stats]
+          finish, usage, error = 'error', nil, nil
+          begin
+            notify(:start, id: id, prompt_tokens: prompt_tokens, limit: limit)
+            if @observers
+              progress_report = timings.on_progress
+              timings.on_progress = lambda do |fields|
+                progress_report&.call(fields)
+                notify(:progress, id: id, processed: fields[:processed], total: fields[:total])
+              end
+              observed = emit
+              emit = lambda do |field, value|
+                notify(:progress, id: id, field: field)
+                observed.call(field, value)
+              end
+            end
+            reason, cached = complete(prepared, request, limit, timings, &emit)
+            stats = timings.to_h
+            warn format("citri %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
+                        id, stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
+                        stats[:predicted_n], stats[:predicted_per_second])
+            usage = {prompt_tokens: prompt_tokens, prompt_tokens_details: {cached_tokens: cached},
+                     completion_tokens: timings.predicted_n, total_tokens: prompt_tokens + timings.predicted_n}
+            finish = reason
+            [reason, usage, stats]
+          rescue Cancelled
+            finish = 'disconnect'
+            raise
+          rescue StandardError => e
+            error = e.class.name
+            raise
+          ensure
+            notify(:finish, id: id, finish: finish, usage: usage, timings: (timings.to_h rescue nil), error: error) if @observers
+          end
         end
       end
       if stream
         stream_response(base, chat, stream_options['include_usage'], live_timings && timings, generate, progress && timings)
       else
         complete_response(base, chat, generate)
+      end
+    end
+
+    def notify(event, **fields)
+      @observers&.each do |observer|
+        observer.call(event, fields)
+      rescue StandardError => e
+        warn "citri: an observer failed on #{event}: #{e.class}: #{e.message}"
       end
     end
 
