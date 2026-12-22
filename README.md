@@ -20,6 +20,7 @@ citri --engine MuseGlimmer15/RX7900XTX --listen
 
 - `--engine NAME` (or `-e NAME`) selects the engine. The name maps to the file `citri/engine/<name in lowercase>.rb` and the class `Citri::Engine::<name with :: for />`.
 - `--listen` serves the OpenAI-compatible endpoint at `http://127.0.0.1:8080/v1` and the chat UI at `/`. `--listen 9000` or `--listen HOST:PORT` choose another address. The API accepts requests without authentication.
+  When listening on a loopback address or `localhost`, the UI and API require a `Host` of `localhost` or a loopback IP address, with an optional port. If using a reverse proxy, set its upstream `Host` accordingly. This check does not apply to non-loopback listeners, including wildcard addresses.
 - Without `--listen`, the prompt on stdin is sent to the engine in process as one user message. The answer goes to stdout and any reasoning to stderr.
 - `-m SPEC` is short for `--model SPEC`. Every other option goes to the engine as a keyword argument: `--name VALUE` and `--name=VALUE` give `name: "VALUE"`, and `--enable-name` and `--disable-name` give `true` and `false`.
 - `citri --engine NAME --help` adds the engine's options to the launcher's.
