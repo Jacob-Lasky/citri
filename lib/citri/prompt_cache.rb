@@ -133,10 +133,19 @@ module Citri
       # request cancelled mid-prefill sees a sparser table than before.
       @checkpoint_boundary = boundary
       @checkpoint_start = @target.position
+      # A changed final question can otherwise miss up to SPACING tokens.
+      # Split only at an existing 512-token batch boundary, or
+      # reuse a matching checkpoint left by an earlier suffix edit.
+      @question_edge = nil
+      if reuse && boundary >= 16_384
+        edge = ((boundary - 128) / 512) * 512
+        previous = [@checkpoint_start, ((boundary - 1) / SPACING) * SPACING].max
+        @question_edge = edge if edge >= previous && (edge - previous) % 512 == 0
+      end
       @checkpoint_plan = nil
       while @target.position < boundary
         pos = @target.position
-        stop = [boundary, (pos / SPACING + 1) * SPACING].min
+        stop = next_stop(pos)
         prefill_segment(ids, pos, stop, timings)
         checkpoint(stop)
       end
@@ -347,6 +356,12 @@ module Citri
       kept.drop(1)
     end
 
+    # Keep the planning pass and the actual prefill on the same schedule.
+    def next_stop(pos)
+      stop = [@checkpoint_boundary, (pos / SPACING + 1) * SPACING].min
+      @question_edge && pos < @question_edge ? [stop, @question_edge].min : stop
+    end
+
     # Positions whose snapshot thinning at @checkpoint_boundary would keep,
     # simulating the same thinning over every remaining segment stop.
     def checkpoint_plan
@@ -354,16 +369,18 @@ module Citri
       kept = @checkpoints.keys
       pos = @checkpoint_start
       while pos < @checkpoint_boundary
-        stop = [@checkpoint_boundary, (pos / SPACING + 1) * SPACING].min
+        stop = next_stop(pos)
         survivors = PromptCache.thin_checkpoints(kept, stop)
         kept = kept.select { |n| survivors.include?(n) } + [stop]
         pos = stop
       end
+      kept << @question_edge if @question_edge
       @checkpoint_plan = kept.to_h { |n| [n, true] }
     end
 
     def checkpoint(position)
       survivors = PromptCache.thin_checkpoints(@checkpoints.keys,position)
+      survivors << @question_edge if @question_edge && position == @checkpoint_boundary
       kept = @checkpoints.select { |n,_| survivors.include?(n) }
       if @checkpoint_boundary && !checkpoint_plan[position]
         self.checkpoints = kept

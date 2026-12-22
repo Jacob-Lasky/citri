@@ -272,4 +272,45 @@ class PromptCacheTest < Minitest::Test
       end
     end
   end
+
+  def test_append_keeps_the_normal_end_of_prompt_checkpoint
+    each_storage do |storage|
+      c = cache(storage: storage)
+      ids = Array.new(64_668, 1)
+      assert_equal 0, warm(c, 'same', ids)
+      assert_equal ids.length - 1, warm(c, 'same', ids + Array.new(83, 2))
+      c
+    end
+  end
+
+  def test_question_edge_survives_successive_edits
+    each_storage do |storage|
+      c = cache(storage: storage)
+      [20_748, 64_668].each do |n|
+        prefix = Array.new(n - 16, n)
+        4.times do |i|
+          ids = prefix + Array.new(16, i)
+          expected = i.zero? ? 0 : ((n - 1 - 128) / 512) * 512
+          assert_equal expected, warm(c, 'same', ids)
+        end
+      end
+      c
+    end
+  end
+
+  def test_short_prompt_and_early_edit
+    each_storage do |storage|
+      c = cache(storage: storage)
+      ids = Array.new(12_002, 1)
+      warm(c, 'same', ids)
+      ids[-20] = 2
+      assert_equal 8192, warm(c, 'same', ids)
+      long = Array.new(20_748, 1)
+      warm(c, 'same', long)
+      long[100] = 2
+      assert_equal 0, warm(c, 'same', long)
+      assert_equal 0, warm(c, 'same', long, reuse: false)
+      c
+    end
+  end
 end
