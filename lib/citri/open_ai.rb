@@ -29,7 +29,7 @@ module Citri
 
     # A completion request after the checks common to every engine. sampling
     # holds the request's sampling fields as symbols.
-    Request = Struct.new(:chat, :data, :sampling, :seed, :stops, :cache_key, :reuse, keyword_init: true)
+    Request = Struct.new(:chat, :data, :reasoning_budget_tokens, :sampling, :seed, :stops, :cache_key, :reuse, keyword_init: true)
 
     class Timings
       attr_reader :predicted_n
@@ -265,7 +265,9 @@ module Citri
       raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
-      request = Request.new(chat: chat, data: data, sampling: options, seed: seed, stops: stops, cache_key: cache_key, reuse: reuse)
+      budget = data.fetch('reasoning_budget_tokens', -1)
+      raise ArgumentError, 'reasoning_budget_tokens must be an integer >= -1' unless budget.is_a?(Integer) && budget >= -1
+      request = Request.new(chat: chat, data: data, reasoning_budget_tokens: (budget if chat && budget >= 0), sampling: options, seed: seed, stops: stops, cache_key: cache_key, reuse: reuse)
 
       prepared = prepare(request)
       prompt_tokens = prepared.prompt_tokens
